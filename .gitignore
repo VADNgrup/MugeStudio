@@ -1,5 +1,43 @@
-# Object file
-*.o
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
 
-# Ada Library Information
+# Frontend / Node dependencies & build outputs
+node_modules/
+dist/
+build/
+.next/
+out/
+
+# Environment & secrets (never commit API keys)
+.env
+.env.*
+!.env.example
+
+# Runtime backend data & local SQLite databases
+BE/data/
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Allow the tracked template database file
+!BE/db/template.db
+
+# Logs & OS / editor files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Legacy entries
+*.o
 *.ali

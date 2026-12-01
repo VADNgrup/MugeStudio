@@ -1,0 +1,1 @@
+"""MugeStudio FastAPI backend package."""
