@@ -1,146 +1,343 @@
-# MugeStudio Backend
+# MugeStudio Backend (FastAPI + SQLite)
 
-## Trạng thái
+The backend API server for **MugeStudio**, an AI-assisted music creation studio.  
+It is built with **Python (FastAPI)** and **SQLite** (Python's built-in `sqlite3`), designed to run locally on Windows, macOS, or Ubuntu with minimal setup.
 
-> **Backend chưa được triển khai.** Thư mục này hiện chỉ có tài liệu thiết kế. Frontend Next.js đang dùng dữ liệu seed, `localStorage` và giả lập generation; các Route Handler hiện có trả dữ liệu demo, không kết nối database hoặc AI service.
+---
 
-## Mục tiêu
+## Table of Contents
 
-Backend phục vụ một người dùng chạy MugeStudio trên máy cá nhân, trước tiên trên Ubuntu. Backend chịu trách nhiệm:
+1. [What This Backend Does](#1-what-this-backend-does)
+2. [Architecture & Folder Structure](#2-architecture--folder-structure)
+3. [Prerequisites](#3-prerequisites)
+4. [Quick Start (Step-by-Step)](#4-quick-start-step-by-step)
+5. [How the SQLite Database & `template.db` Work](#5-how-the-sqlite-database--templatedb-work)
+6. [API Reference & Examples](#6-api-reference--examples)
+7. [Connecting Real AI Providers (ACE-Step / Gemini Lyria)](#7-connecting-real-ai-providers-ace-step--gemini-lyria)
+8. [Running Tests](#8-running-tests)
+9. [Troubleshooting](#9-troubleshooting)
 
-- Làm cổng API ổn định giữa Next.js và các AI service local/cloud.
-- Quản lý job sinh nhạc bất đồng bộ và chuẩn hóa trạng thái từ provider.
-- Tải file kết quả về storage cục bộ, lưu metadata và trả URL/ID cho editor.
-- Giữ credential của cloud provider ở phía server.
-- Thay các API seed hiện tại bằng persistence thật cho project, job, log và storage.
+---
 
-## Kiến trúc đề xuất
+## 1. What This Backend Does
+
+- **AI Service Management (`/api/ai-services`)**: Stores local/cloud AI service configurations in SQLite and runs server-side health checks (avoiding browser CORS issues and keeping cloud API keys strictly on the server).
+- **Asynchronous Music Generation (`/api/projects/{projectId}/generations`)**: Accepts generation requests (`202 Accepted`), runs jobs in the background (`queued -> running -> succeeded | failed`), and lets the frontend poll progress via `GET /api/generations/{generationId}`.
+- **Provider Adapter Layer**: Abstracts different AI backends behind one interface:
+  - `dummy` (`DummyProvider`): Offline demo provider that returns bundled WAV samples so every team member can test the full workflow without a GPU or API key.
+  - `ace-step` (`AceStepProvider`): Adapter for local **ACE-Step 1.5** (`http://127.0.0.1:8001`).
+  - `gemini-lyria` (`GeminiLyriaProvider`): Adapter for **Google Gemini Lyria** cloud API (reads `GEMINI_API_KEY` from `.env`).
+- **Audio Streaming (`/api/storage/files/{assetId}/content`)**: Streams WAV/MP3 files from local disk with automatic HTTP `Range` (`206 Partial Content`) support for browser seek/preview playback.
+- **Projects, Logs & Storage (`/api/projects`, `/api/storage`)**: Serves persistent project metadata, logs, and folder/file trees from SQLite.
+
+---
+
+## 2. Architecture & Folder Structure
 
 ```mermaid
 flowchart LR
-  FE[Next.js frontend] -->|same-origin /api| BFF[Next.js route proxy hoặc backend API]
-  BFF --> SVC[Music service adapter]
-  SVC -->|local| ACE[ACE-Step API · 127.0.0.1:8001]
-  SVC -->|cloud| CLOUD[Cloud provider]
-  BFF --> DB[(SQLite · metadata/jobs)]
-  BFF --> FS[(Local audio storage)]
+  FE["Next.js Frontend (:3000)"] --> API["FastAPI Backend (:8000)"]
+  API --> DB[("SQLite (BE/data/mugestudio.db)")]
+  API --> FS[("Local Audio Files (BE/data/audio/)")]
+  API --> ADAPTER["Provider Adapter Layer"]
+  ADAPTER -->|Offline demo| DUMMY["DummyProvider"]
+  ADAPTER -->|Local GPU| ACE["ACE-Step 1.5 (:8001)"]
+  ADAPTER -->|Cloud API| GEMINI["Gemini Lyria"]
 ```
 
-Để khởi đầu trên một máy Ubuntu, dùng backend Python/FastAPI làm lớp adapter và orchestration là lựa chọn phù hợp vì ACE-Step cũng cung cấp REST API Python. Frontend nên gọi cùng origin Next.js; Next.js Route Handler có thể proxy sang backend để tránh CORS. Chỉ thêm database ngoài SQLite hoặc queue riêng khi có nhu cầu thực tế.
-
-Không để browser gọi thẳng endpoint cloud hoặc chứa cloud API key. API backend chỉ nhận `serviceId` đã cấu hình, không nên nhận URL tùy ý từ mỗi request. Nếu cho phép cấu hình URL, backend phải chặn SSRF và chỉ cho gọi địa chỉ/service đã duyệt.
-
-## ACE-Step 1.5 trên Ubuntu
-
-Repository upstream yêu cầu Python 3.11–3.12 và khuyến nghị CUDA GPU (cũng có các backend phần cứng khác). Hướng dẫn nhanh upstream:
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-git clone https://github.com/ACE-Step/ACE-Step-1.5.git
-cd ACE-Step-1.5
-uv sync
-uv run acestep-api
-```
-
-API mặc định chạy ở `http://localhost:8001`; kiểm tra bằng `GET /health`. Xem thêm [hướng dẫn cài đặt chính thức](https://github.com/ace-step/ACE-Step-1.5/blob/main/docs/en/INSTALL.md) để chọn backend theo GPU/driver, và [REST API chính thức](https://github.com/ace-step/ACE-Step-1.5/blob/main/docs/en/API.md) để biết payload, xác thực và cấu hình.
-
-Luồng ACE-Step API:
-
-1. `POST /release_task` với prompt và tham số generation; nhận `task_id`.
-2. `POST /query_result` với `task_id_list` để lấy trạng thái. `0` là đang chạy, `1` thành công, `2` thất bại.
-3. Khi thành công, phân tích result và tải audio từ URL `/v1/audio?path=...`.
-
-## Gemini Lyria cloud adapter
-
-Trang Gemini Music Generation là trang giới thiệu sản phẩm. Endpoint API để backend gọi là:
+### Folder Layout (`MugeStudio/BE/`)
 
 ```text
-POST https://generativelanguage.googleapis.com/v1beta/interactions
+BE/
+  .env.example              # Template for environment variables (copy to .env)
+  pyproject.toml            # Python project & uv dependency configuration
+  requirements.txt          # Standard pip dependency list (for non-uv users)
+  uv.lock                   # Locked dependency versions for reproducible installs
+  schema.sql                # SQLite DDL (STRICT tables, foreign keys, indexes)
+  db/
+    template.db             # Tracked in Git: clean pre-seeded SQLite template DB
+  data/                     # IGNORED by Git: created automatically at startup
+    mugestudio.db           # Your local runtime database (copied from template.db)
+    audio/
+      demo/                 # Bundled demo WAV files copied on first startup
+      projects/             # Real AI-generated audio files
+      tmp/                  # Temporary files during atomic audio writes
+  app/
+    main.py                 # FastAPI entrypoint, CORS, lifespan startup hook
+    config.py               # Environment loading & path-traversal protection
+    http_utils.py           # Consistent { "data": ... } / { "error": ... } responses
+    db/
+      client.py             # SQLite connection (PRAGMA foreign_keys=ON, WAL, BEGIN IMMEDIATE)
+      seed.py               # Deterministic seed data & WAV waveform peak analyzer
+      bootstrap.py          # template.db builder & startup auto-copy logic
+      build_template.py     # CLI script to rebuild db/template.db
+    providers/
+      base.py               # Provider interface & prompt builder
+      dummy.py              # Offline demo provider
+      ace_step.py           # ACE-Step 1.5 REST adapter
+      gemini_lyria.py       # Gemini Lyria cloud adapter
+      registry.py           # Provider lookup registry
+    routers/
+      ai_services.py        # /api/ai-services CRUD + health check + SSRF protection
+      generations.py        # /api/projects/{id}/generations & /api/generations/{id}
+      storage.py            # /api/storage & Range-enabled audio streaming
+      projects.py           # /api/projects, /api/projects/{id}, /logs
+    services/
+      generation_runner.py  # Background job runner that updates SQLite & saves audio
+  tests/
+    test_health.py
+    test_database.py
+    test_ai_services_and_generations.py
 ```
 
-Request mẫu theo Gemini API:
+---
 
-```json
-{
-  "model": "lyria-3.5",
-  "input": "A warm piano melody with a restrained lo-fi drum groove",
-  "response_format": { "type": "audio" }
-}
+## 3. Prerequisites
+
+- **Python 3.11 or newer** (3.12 or 3.13 recommended)
+- **Option A (Recommended)**: [`uv`](https://docs.astral.sh/uv/) package manager
+- **Option B**: Standard Python `venv` + `pip`
+
+---
+
+## 4. Quick Start (Step-by-Step)
+
+Open a terminal and move into the `BE` directory:
+
+```bash
+cd MugeStudio/BE
 ```
 
-Gửi `x-goog-api-key`, `Api-Revision: 2026-05-20` và `Content-Type: application/json` từ backend. API key cần nằm trong môi trường server hoặc secret store, không nằm trong request từ browser. Response Interactions có audio base64 trong các output steps; adapter phải giải mã rồi ghi file WAV (đã yêu cầu `response_format`) cùng `.meta` vào storage. Tham khảo [tài liệu Gemini music generation](https://ai.google.dev/gemini-api/docs/music-generation) và [trang giới thiệu Lyria](https://gemini.google/overview/music-generation/).
+### Step 1: Create your `.env` file (optional for dummy mode)
 
-`lyria-3-clip-preview` tạo clip MP3 dài cố định 30 giây. `lyria-3.5` tạo bài nhạc dài khoảng vài phút và hỗ trợ WAV; độ dài có thể được định hướng trong prompt. Form studio giới hạn tối đa 10 giây, nên adapter cần crop output hoặc thông báo rõ thời lượng thực tế trước khi lưu. Xem [tài liệu model và định dạng đầu ra](https://ai.google.dev/gemini-api/docs/music-generation).
+Copy `.env.example` to `.env`:
 
-ACE-Step API mặc định bind vào loopback theo tài liệu upstream. Nên giữ nó trên cùng máy với backend. Nếu cần gọi từ thiết bị khác trong mạng LAN, cần chủ động cấu hình bind host, xác thực và firewall; không public port generation trực tiếp ra Internet.
+- **Windows (PowerShell)**:
+  ```powershell
+  Copy-Item .env.example .env
+  ```
+- **Ubuntu / macOS (Bash)**:
+  ```bash
+  cp .env.example .env
+  ```
 
-## API MugeStudio dự kiến
+> **Security Note**: Never commit `.env` or any real API keys to Git. `.env` is already excluded by `.gitignore`.
 
-| Method | Endpoint | Mục đích |
+### Step 2: Install dependencies
+
+- **Using `uv` (Recommended)**:
+  ```bash
+  uv sync
+  ```
+- **Using standard `venv` + `pip`**:
+  - Windows (PowerShell):
+    ```powershell
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    pip install -r requirements.txt
+    ```
+  - Ubuntu / macOS (Bash):
+    ```bash
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install -r requirements.txt
+    ```
+
+### Step 3: Start the backend server
+
+- **Using `uv`**:
+  ```bash
+  uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+  ```
+- **Using activated `venv`**:
+  ```bash
+  uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+  ```
+
+### Step 4: Verify it is running
+
+Open these URLs in your browser:
+- **Health Check**: `http://127.0.0.1:8000/api/health`
+- **Interactive API Docs (Swagger UI)**: `http://127.0.0.1:8000/docs`
+
+On first startup, the server automatically creates `BE/data/mugestudio.db` from `BE/db/template.db` and copies the bundled demo WAV files into `BE/data/audio/demo/`.
+
+---
+
+## 5. How the SQLite Database & `template.db` Work
+
+### Why we separate `db/template.db` and `data/mugestudio.db`
+
+| File | Tracked in Git? | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/ai-services` | Liệt kê cấu hình service đã đăng ký, không trả secret |
-| `POST` | `/api/ai-services` | Thêm service local/cloud |
-| `PATCH` | `/api/ai-services/{serviceId}` | Sửa, bật/tắt hoặc đặt mặc định |
-| `DELETE` | `/api/ai-services/{serviceId}` | Xóa service |
-| `POST` | `/api/ai-services/{serviceId}/health` | Kiểm tra kết nối service từ backend |
-| `POST` | `/api/generations` | Tạo generation job |
-| `GET` | `/api/generations/{generationId}` | Lấy trạng thái/kết quả job |
-| `POST` | `/api/generations/{generationId}/cancel` | Hủy job nếu provider hỗ trợ |
-| `GET` | `/api/projects` | Liệt kê project |
-| `GET`, `PATCH`, `DELETE` | `/api/projects/{projectId}` | Đọc, cập nhật, xóa project |
-| `GET` | `/api/projects/{projectId}/logs` | Đọc lịch sử project |
-| `GET` | `/api/storage` | Liệt kê file/folder |
+| `BE/db/template.db` | **Yes** | Clean, single-file (~128 KB) template database containing the schema and initial demo seed data. |
+| `BE/data/mugestudio.db` | **No** (`.gitignore`) | Your local working database. Auto-copied from `template.db` on first startup so local experiments never pollute Git. |
+| `BE/data/audio/` | **No** (`.gitignore`) | Local audio files stored on disk (not inside SQLite BLOBs) for fast HTTP `Range` streaming and small DB size. |
 
-Payload generation gợi ý:
+### Common Database Commands
+
+- **Rebuild `BE/db/template.db`** (run this after editing `schema.sql` or `app/db/seed.py`):
+  ```bash
+  uv run python -m app.db.build_template
+  ```
+- **Reset your local runtime database** back to the clean template state:
+  ```bash
+  uv run python -c "from app.db.bootstrap import reset_runtime_db; print(reset_runtime_db())"
+  ```
+
+### Initial Seed Data Included in `template.db`
+
+- **AI Services**:
+  - `dummy-audio` (default, enabled, offline demo provider)
+  - `ace-step-local` (`http://127.0.0.1:8001`, enabled)
+  - `gemini-lyria-cloud` (disabled by default, references `GEMINI_API_KEY` env var)
+- **Project**: `midnight-in-kyoto` with 3 tracks (`melody`, `drums`, `bass`), 3 demo audio assets, 6 timeline clips, 3 generation history entries, 4 storage items, and 4 project logs.
+
+---
+
+## 6. API Reference & Examples
+
+All JSON success responses use `{ "data": ... }`.  
+All JSON error responses use `{ "error": "Readable message", "errorCode": "MACHINE_CODE" }`.
+
+### Endpoints Summary
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Backend health check (Python & SQLite versions) |
+| `GET` | `/api/ai-services` | List configured AI services (never returns secrets) |
+| `POST` | `/api/ai-services` | Register a new local/cloud AI service (SSRF-validated) |
+| `PATCH` | `/api/ai-services/{serviceId}` | Update settings, enable/disable, or set default |
+| `DELETE` | `/api/ai-services/{serviceId}` | Delete a non-default AI service |
+| `POST` | `/api/ai-services/{serviceId}/health` | Run server-side health check and update connection status |
+| `POST` | `/api/projects/{projectId}/generations` | Start an async generation job (`202 Accepted`) |
+| `POST` | `/api/generations` | Alias for starting a generation job (`projectId` in body) |
+| `GET` | `/api/projects/{projectId}/generations` | List generation history for a project |
+| `GET` | `/api/generations/{generationId}` | Poll job status (`queued`, `running`, `succeeded`, `failed`, `canceled`) |
+| `PATCH` | `/api/generations/{generationId}` | Update clip name, prompt, or generation settings metadata |
+| `POST` | `/api/generations/{generationId}/cancel` | Cancel a queued or running job |
+| `GET` | `/api/storage` | List folders and audio files |
+| `GET` | `/api/storage/files/{assetId}/content` | Stream audio bytes (supports HTTP `Range` / `206 Partial Content`) |
+| `GET` | `/api/projects` | List projects |
+| `GET` | `/api/projects/{projectId}` | Get single project metadata |
+| `GET` | `/api/projects/{projectId}/logs` | Get project activity logs |
+
+### Example 1: Check AI Service Health
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/ai-services/dummy-audio/health
+```
+
+### Example 2: Start a Generation Job (`202 Accepted`)
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/projects/midnight-in-kyoto/generations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "serviceId": "dummy-audio",
+    "mode": "prompt",
+    "clipName": "Warm Kyoto Piano",
+    "input": {
+      "prompt": "Soft dreamy piano motif over a warm lo-fi beat",
+      "instrument": "Piano",
+      "mood": "Dreamy",
+      "bpm": 96,
+      "key": "C minor",
+      "durationSeconds": 8,
+      "effects": ["Reverb"],
+      "negativePrompt": "vocals"
+    }
+  }'
+```
+
+Response (`202 Accepted`):
 
 ```json
 {
-  "projectId": "midnight-in-kyoto",
-  "serviceId": "ace-step-local",
-  "input": {
-    "prompt": "A warm piano motif over a slow lo-fi beat",
-    "durationSeconds": 10,
-    "bpm": 96,
-    "model": "acestep-v15-turbo",
-    "audioFormat": "wav"
+  "data": {
+    "generationId": "gen_a1b2c3d4e5f6",
+    "projectId": "midnight-in-kyoto",
+    "serviceId": "dummy-audio",
+    "versionNo": 4,
+    "status": "queued",
+    "isDemo": true,
+    "pollUrl": "/api/generations/gen_a1b2c3d4e5f6"
   }
 }
 ```
 
-Phản hồi `POST /api/generations` nên trả `202 Accepted` cùng `generationId` và trạng thái `queued`. Backend chuẩn hóa trạng thái về `queued | running | succeeded | failed | canceled`, không để frontend phụ thuộc enum của một provider. Khi hoàn tất, trả ID/URL file nội bộ và metadata như duration, BPM, key, model, prompt và service đã dùng.
+### Example 3: Poll Generation Result
 
-## Dữ liệu và lưu trữ đề xuất
-
-- **AIService**: ID, tên, kiểu `local/cloud`, provider (`ace-step`, `gemini-lyria`, `custom`), base URL, model, enabled, default và lần health check gần nhất. Secret lưu trong env/OS credential store; chỉ lưu secret reference trong metadata.
-- **Generation**: ID, project ID, service ID, trạng thái, prompt/tham số, provider task ID, lỗi đã chuẩn hóa, timestamps và output file ID.
-- **Project/Track/Clip/Log**: metadata của project dựng nhạc. Clip tham chiếu file audio và thông tin vị trí trên timeline.
-- **Storage**: mỗi clip hoàn tất có cặp `{clipId}.wav` và `{clipId}.meta`; file audio trên filesystem cục bộ, metadata sidecar giữ prompt/settings/service/status. SQLite giữ metadata, ID/filename bất biến, đường dẫn tương đối, dung lượng, định dạng và parent folder.
-
-Không lưu audio nhị phân trong SQLite. Lưu đường dẫn tương đối dưới thư mục dữ liệu cấu hình, ví dụ `data/audio/{projectId}/{generationId}.wav`; xác thực đường dẫn để không cho truy cập ra ngoài thư mục storage.
-
-## Cấu hình môi trường gợi ý
-
-```dotenv
-MUGE_DATA_DIR=./data
-MUGE_DATABASE_URL=sqlite:///./data/mugestudio.db
-ACESTEP_BASE_URL=http://127.0.0.1:8001
-# Cloud keys chỉ đặt ở backend, ví dụ:
-# MUSIC_PROVIDER_API_KEY=...
+```bash
+curl http://127.0.0.1:8000/api/generations/gen_a1b2c3d4e5f6
 ```
 
-> Không commit `.env` hoặc API key vào Git. Giao diện `/ai-services` hiện chỉ lưu metadata trong browser và chưa gửi credential nào.
+Response when finished (`200 OK`):
 
-## Việc cần làm tiếp theo
+```json
+{
+  "data": {
+    "generationId": "gen_a1b2c3d4e5f6",
+    "projectId": "midnight-in-kyoto",
+    "serviceId": "dummy-audio",
+    "versionNo": 4,
+    "status": "succeeded",
+    "isDemo": true,
+    "result": {
+      "assetId": "asset-demo-piano",
+      "audioUrl": "/api/storage/files/asset-demo-piano/content",
+      "fileName": "Melody piano v1.wav",
+      "mediaType": "audio/wav",
+      "durationSeconds": 8,
+      "bpm": 96,
+      "key": "C minor",
+      "waveformPeaks": [0.12, 0.45, "..."]
+    }
+  }
+}
+```
 
-1. Chọn và scaffold backend FastAPI, cấu hình CORS/proxy chỉ cho môi trường local.
-2. Làm ACE-Step adapter: health check, submit task, poll result, download audio, timeout và lỗi.
-3. Thêm SQLite và filesystem storage; expose route tương thích với frontend.
-4. Thay generation placeholder bằng job thật, cập nhật UI polling và lưu clip/audio.
-5. Thêm adapter cloud cụ thể sau khi chọn provider; credential chỉ được backend đọc.
-6. Xác minh quy trình cài đặt với Ubuntu, GPU/driver và cấu hình ACE-Step thực tế của máy.
+> **Tip (Testing Failure Handling)**: When using `dummy-audio`, include `[fail]` anywhere in `prompt` to simulate a `failed` generation job.
 
-## Tài liệu liên quan
+---
 
-- [Kiến trúc frontend và tổng thể](../.docs/architecture.md)
-- [Frontend README](../FE/readme.md)
-- [ACE-Step 1.5 upstream](https://github.com/ace-step/ACE-Step-1.5)
+## 7. Connecting Real AI Providers (ACE-Step / Gemini Lyria)
+
+### Local: ACE-Step 1.5
+
+1. Start ACE-Step 1.5 locally on port `8001` (see [ACE-Step 1.5 upstream docs](https://github.com/ace-step/ACE-Step-1.5)):
+   ```bash
+   uv run acestep-api
+   ```
+2. Verify connection through MugeStudio BE:
+   ```bash
+   curl -X POST http://127.0.0.1:8000/api/ai-services/ace-step-local/health
+   ```
+3. Pass `"serviceId": "ace-step-local"` in your generation request (or set it as default via `PATCH /api/ai-services/ace-step-local`).
+
+### Cloud: Gemini Lyria
+
+1. Add your API key to `MugeStudio/BE/.env`:
+   ```dotenv
+   GEMINI_API_KEY=your_actual_api_key_here
+   ```
+2. Restart the FastAPI server, enable `gemini-lyria-cloud` via `PATCH /api/ai-services/gemini-lyria-cloud` (`{"enabled": true}`), and check health via `POST /api/ai-services/gemini-lyria-cloud/health`.
+
+---
+
+## 8. Running Tests
+
+Run the full automated test suite (health checks, SQLite constraints, `template.db` bootstrap, SSRF protection, async generation, and HTTP `Range` streaming):
+
+```bash
+uv run pytest -v
+```
+
+---
+
+## 9. Troubleshooting
+
+- **Port `8000` is already in use**: Start with a different port, e.g. `--port 8002`, and update `PORT` in `.env`.
+- **`python` command opens Microsoft Store on Windows**: Use `uv run ...` instead, or disable the Windows App Execution Alias for `python.exe`.
+- **Database looks out of sync after pulling new schema changes**: Run `reset_runtime_db()` (see Section 5) to copy the latest `db/template.db` into `data/mugestudio.db`.
+- **Related docs**: [Overall Architecture](../.docs/architecture.md), [Backend Schema Proposal](../.docs/mugestudio-backend-schema-v3.en.md), [Frontend API Reference](../FE/API_REFERENCE.md).
