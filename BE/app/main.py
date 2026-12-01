@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import Settings, settings
 from app.db.bootstrap import ensure_runtime_storage
 from app.http_utils import register_exception_handlers
+from app.routers import ai_services, generations, projects, storage
 
 
 def _make_lifespan(cfg: Settings):
@@ -64,11 +65,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     async def get_health() -> dict[str, dict[str, str]]:
         return {"data": _health_payload()}
 
-    # Step 3 router mount points:
-    # - /api/ai-services
-    # - /api/projects & /api/projects/{project_id}/generations
-    # - /api/generations
-    # - /api/storage
+    app.include_router(ai_services.router)
+    app.include_router(generations.router)
+    app.include_router(storage.router)
+    app.include_router(projects.router)
 
     return app
 
