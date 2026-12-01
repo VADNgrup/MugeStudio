@@ -10,14 +10,18 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import settings
+from app.config import Settings, settings
+from app.db.bootstrap import ensure_runtime_storage
 from app.http_utils import register_exception_handlers
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    # Step 2 will hook runtime SQLite initialization from db/template.db here.
-    yield
+def _make_lifespan(cfg: Settings):
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        ensure_runtime_storage(cfg)
+        yield
+
+    return lifespan
 
 
 def _health_payload() -> dict[str, str]:
@@ -30,16 +34,18 @@ def _health_payload() -> dict[str, str]:
     }
 
 
-def create_app() -> FastAPI:
+def create_app(cfg: Settings | None = None) -> FastAPI:
+    active_settings = cfg or settings
     app = FastAPI(
         title="MugeStudio Backend API",
         version="0.1.0",
-        lifespan=lifespan,
+        lifespan=_make_lifespan(active_settings),
     )
+    app.state.settings = active_settings
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[settings.cors_origin],
+        allow_origins=[active_settings.cors_origin],
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Range"],
