@@ -11,9 +11,10 @@ export type GenerationSettings = {
   negativePrompt: string;
 };
 
-export type GenerationStatus = "queued" | "running" | "succeeded" | "failed";
+export type GenerationStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
 
 export type ClipGeneration = {
+  generationId?: string;
   status: GenerationStatus;
   serviceId: string;
   settings: GenerationSettings;
@@ -105,10 +106,13 @@ export type AIService = {
   id: string;
   name: string;
   deployment: "local" | "cloud";
-  provider: "ace-step" | "gemini-lyria" | "custom";
+  provider: "dummy" | "ace-step" | "gemini-lyria" | "custom";
   baseUrl: string;
   model: string;
   enabled: boolean;
   isDefault: boolean;
   connection: "unknown" | "online" | "offline";
+  lastCheckedAt?: string | null;
+  secretRef?: string | null;
+  hasSecret?: boolean;
 };

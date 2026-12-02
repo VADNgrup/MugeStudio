@@ -32,7 +32,9 @@ class Settings:
 
 def load_settings() -> Settings:
     data_dir = _resolve_from_root(os.getenv("MUGE_DATA_DIR", "./data"))
-    audio_dir = (data_dir / "audio").resolve()
+    audio_dir = _resolve_from_root(
+        os.getenv("MUGE_AUDIO_DIR", str(data_dir / "audio"))
+    )
     db_path = _resolve_from_root(
         os.getenv("MUGE_DB_PATH", str(data_dir / "mugestudio.db"))
     )

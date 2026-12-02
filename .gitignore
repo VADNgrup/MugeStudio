@@ -20,8 +20,10 @@ out/
 .env.*
 !.env.example
 
-# Runtime backend data & local SQLite databases
+# Runtime backend data, audio storage & local SQLite databases
 BE/data/
+BE/storage/*
+!BE/storage/README.md
 *.db
 *.sqlite
 *.sqlite3

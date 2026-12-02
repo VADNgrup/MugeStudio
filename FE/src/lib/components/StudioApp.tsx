@@ -49,6 +49,8 @@ import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import ApiGuide from "./ApiGuide";
 import AIServiceManager from "./AIServiceManager";
+import { studioApi } from "../api/client";
+import { resolveApiUrl } from "../api/endpoints";
 import { initialAIServices, initialClips, initialProjects, initialTracks, storedSounds } from "../data/seed";
 import { useStudioData } from "../hooks/use-studio-data";
 import { usePersistentState } from "../hooks/use-persistent-state";
@@ -205,6 +207,24 @@ export default function StudioApp() {
   const selected = clips.find((clip) => clip.id === selectedClip);
   useEffect(() => setBpm(currentProject.bpm), [currentProject.id, currentProject.bpm]);
   useEffect(() => {
+    let cancelled = false;
+    studioApi.getAIServices()
+      .then((remoteServices) => {
+        if (cancelled || !remoteServices.length) return;
+        setAiServices(remoteServices);
+        setSelectedServiceId((currentId) => {
+          if (remoteServices.some((s) => s.id === currentId && s.enabled)) return currentId;
+          return remoteServices.find((s) => s.isDefault && s.enabled)?.id
+            ?? remoteServices.find((s) => s.enabled)?.id
+            ?? remoteServices[0].id;
+        });
+      })
+      .catch(() => {
+        // Backend offline: keep localStorage / seed AI services
+      });
+    return () => { cancelled = true; };
+  }, [setAiServices, setSelectedServiceId]);
+  useEffect(() => {
     const demoFiles: Record<string, string> = {
       "file-drum-loop": "/demo-audio/warm-drum-loop.wav",
       "file-melody": "/demo-audio/kyoto-piano-sketch.wav",
@@ -253,12 +273,12 @@ export default function StudioApp() {
     showToast("Clip duplicated");
   }
 
-  function generateClip(settings: GenerationSettings) {
+  async function generateClip(settings: GenerationSettings) {
     if (!activeService) {
       showToast("Add and enable an AI service before generating sound");
       return;
     }
-    const clipSettings = { ...settings, durationSeconds: Math.max(1, Math.min(10, settings.durationSeconds)) };
+    const clipSettings = { ...settings, durationSeconds: Math.max(1, Math.min(30, settings.durationSeconds)) };
     if (generateMode === "prompt" && clipSettings.prompt.trim().length < 4) {
       showToast("Add a little more detail to your prompt");
       return;
@@ -272,30 +292,92 @@ export default function StudioApp() {
     }
     const start = findAvailableClipStart(0, 17, clips.filter((item) => item.trackId === track.id), "", snap) ?? 0;
     const createdAt = new Date().toISOString();
+    const clipName = clipSettings.prompt.trim() ? clipSettings.prompt.trim().slice(0, 32) : `${clipSettings.instrument} idea`;
+    const fallbackAudio = demoAudioForInstrument(clipSettings.instrument);
     const clip: Clip = {
-        id,
-        name: clipSettings.prompt.trim() ? clipSettings.prompt.trim().slice(0, 32) : `${clipSettings.instrument} idea`,
-        trackId: track.id,
-        start,
-        width: 17,
-        color: track.color,
-        duration: formatClipDuration(clipSettings.durationSeconds),
-        audioUrl: demoAudioForInstrument(clipSettings.instrument),
-        generation: { status: "running", serviceId: activeService.id, settings: clipSettings, fileName: `${id}.wav`, metadataFileName: `${id}.meta`, projectId: currentProject.id, audioUrl: demoAudioForInstrument(clipSettings.instrument), createdAt, isDemo: true },
-      };
+      id,
+      name: clipName,
+      trackId: track.id,
+      start,
+      width: 17,
+      color: track.color,
+      duration: formatClipDuration(clipSettings.durationSeconds),
+      audioUrl: fallbackAudio,
+      generation: { status: "queued", serviceId: activeService.id, settings: clipSettings, fileName: `${id}.wav`, metadataFileName: `${id}.meta`, projectId: currentProject.id, audioUrl: fallbackAudio, createdAt, isDemo: true },
+    };
     setActiveGenerations((count) => count + 1);
     setClips((current) => [...current, clip]);
     setStorageItems((current) => upsertClipMetadataFile(current, clip, currentProject.id, currentProject.name));
     addLog("Generation started", `Started “${clip.name}” with ${activeService.name}`, "generate");
-    window.setTimeout(() => {
-      const completed: Clip = { ...clip, generation: { ...clip.generation!, status: "succeeded" } };
-      setClips((current) => current.map((item) => item.id === id ? completed : item));
-      setStorageItems((current) => upsertGeneratedAudioFile(upsertClipMetadataFile(current, completed, currentProject.id, currentProject.name), completed, currentProject.id, currentProject.name));
-      setSounds((current) => [{ name: clip.name, type: "AI generation (demo)", duration: clip.duration, size: "353 KB", color: clip.color, audioUrl: clip.audioUrl }, ...current]);
-      addLog("Sound generated", `Saved “${clip.name}” as ${clip.generation!.fileName} (demo audio)`, "generate");
+
+    try {
+      const started = await studioApi.startGeneration(currentProject.id, {
+        serviceId: activeService.id,
+        mode: generateMode,
+        clipName,
+        input: clipSettings,
+      });
+      const generationId = started.generationId;
+      setClips((current) => current.map((item) => item.id === id ? {
+        ...item,
+        generation: { ...item.generation!, generationId, status: started.status, isDemo: started.isDemo },
+      } : item));
+
+      let record = started;
+      const deadline = Date.now() + 180_000;
+      while ((record.status === "queued" || record.status === "running") && Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 800));
+        record = await studioApi.getGeneration(generationId);
+        setClips((current) => current.map((item) => item.id === id ? {
+          ...item,
+          generation: { ...item.generation!, status: record.status },
+        } : item));
+      }
+
+      if (record.status === "succeeded" && record.result) {
+        const resolvedAudioUrl = resolveApiUrl(record.result.audioUrl);
+        const completed: Clip = {
+          ...clip,
+          duration: formatClipDuration(record.result.durationSeconds ?? clipSettings.durationSeconds),
+          audioUrl: resolvedAudioUrl,
+          generation: {
+            ...clip.generation!,
+            generationId,
+            status: "succeeded",
+            fileName: record.result.fileName,
+            audioUrl: resolvedAudioUrl,
+            isDemo: record.isDemo,
+          },
+        };
+        setClips((current) => current.map((item) => item.id === id ? completed : item));
+        setStorageItems((current) => upsertGeneratedAudioFile(upsertClipMetadataFile(current, completed, currentProject.id, currentProject.name), completed, currentProject.id, currentProject.name));
+        setSounds((current) => [{ name: completed.name, type: record.isDemo ? "AI generation (demo)" : "AI generation", duration: completed.duration, size: "Audio", color: completed.color, audioUrl: resolvedAudioUrl }, ...current]);
+        addLog("Sound generated", `Saved “${completed.name}” as ${completed.generation!.fileName}`, "generate");
+        showToast(record.isDemo ? "Demo clip saved from backend" : "AI clip generated and saved");
+      } else {
+        setClips((current) => current.map((item) => item.id === id ? {
+          ...item,
+          generation: { ...item.generation!, generationId, status: record.status === "canceled" ? "canceled" : "failed" },
+        } : item));
+        showToast(record.error?.message || `Generation ${record.status}`);
+      }
       setActiveGenerations((count) => Math.max(0, count - 1));
-      showToast("Demo clip saved with its metadata");
-    }, 1800);
+    } catch {
+      // Backend unreachable or unsupported: fall back to local demo simulation
+      setClips((current) => current.map((item) => item.id === id ? {
+        ...item,
+        generation: { ...item.generation!, status: "running" },
+      } : item));
+      window.setTimeout(() => {
+        const completed: Clip = { ...clip, generation: { ...clip.generation!, status: "succeeded" } };
+        setClips((current) => current.map((item) => item.id === id ? completed : item));
+        setStorageItems((current) => upsertGeneratedAudioFile(upsertClipMetadataFile(current, completed, currentProject.id, currentProject.name), completed, currentProject.id, currentProject.name));
+        setSounds((current) => [{ name: clip.name, type: "AI generation (demo)", duration: clip.duration, size: "353 KB", color: clip.color, audioUrl: clip.audioUrl }, ...current]);
+        addLog("Sound generated", `Saved “${clip.name}” as ${clip.generation!.fileName} (offline demo)`, "generate");
+        setActiveGenerations((count) => Math.max(0, count - 1));
+        showToast("Backend offline — saved local demo clip");
+      }, 1500);
+    }
   }
 
   function updateGeneratedClip(clipId: string, patch: Partial<Clip>) {
@@ -305,6 +387,15 @@ export default function StudioApp() {
     setClips((current) => current.map((item) => item.id === clipId ? updated : item));
     setStorageItems((current) => upsertClipMetadataFile(current, updated, currentProject.id, currentProject.name));
     addLog("Clip metadata updated", `Updated metadata for ${updated.generation.fileName}`, "edit");
+    if (updated.generation.generationId) {
+      void studioApi.updateGeneration(updated.generation.generationId, {
+        clipName: updated.name,
+        prompt: updated.generation.settings.prompt,
+        settings: updated.generation.settings,
+      }).catch(() => {
+        // ignore if backend is offline
+      });
+    }
   }
 
   return (
@@ -754,7 +845,7 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
   const moodOptions: [string, string][] = [["Lo-fi", "ローファイ"], ["Pop", "ポップ"], ["Cinematic", "シネマティック"], ["Ambient", "アンビエント"], ["Jazz", "ジャズ"], ["Rock", "ロック"], ["Classical", "クラシック"]];
   const effectOptions = ["Reverb", "Delay", "Chorus", "Compression", "Tape saturation"];
   const effectNames: Record<string, string> = { Reverb: "リバーブ", Delay: "ディレイ", Chorus: "コーラス", Compression: "コンプレッサー", "Tape saturation": "テープサチュレーション" };
-  const statuses: Record<NonNullable<Clip["generation"]>["status"], string> = { queued: "Queued / 待機中", running: "Generating / 生成中", succeeded: "Ready / 完了", failed: "Failed / 失敗" };
+  const statuses: Record<NonNullable<Clip["generation"]>["status"], string> = { queued: "Queued / 待機中", running: "Generating / 生成中", succeeded: "Ready / 完了", failed: "Failed / 失敗", canceled: "Canceled / キャンセル" };
   const updateEditSettings = (patch: Partial<GenerationSettings>) => setEditSettings((current) => current ? { ...current, ...patch } : current);
   const openEditor = (clip: Clip) => {
     if (!clip.generation) return;
