@@ -821,7 +821,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
 }
 
 function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating, services, selectedServiceId, onSelectService, clips, onManageServices, onGenerate, onUpdateClip, onOpenInEditor, showToast }: {
-  projectId: string; mode: GenerateMode; setMode: (mode: GenerateMode) => void; prompt: string; setPrompt: (value: string) => void; generating: boolean;
+  projectId: string; mode: GenerateMode; setMode: (mode: GenerateMode) => void; prompt: string; setPrompt: React.Dispatch<React.SetStateAction<string>>; generating: boolean;
   services: AIService[]; selectedServiceId: string; onSelectService: (id: string) => void; clips: Clip[]; onManageServices: () => void;
   onGenerate: (settings: GenerationSettings) => void; onUpdateClip: (id: string, patch: Partial<Clip>) => void;
   onOpenInEditor: (clip: Clip) => void; showToast: (message: string) => void;

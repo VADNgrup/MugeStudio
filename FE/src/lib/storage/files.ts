@@ -1,6 +1,6 @@
 import type { StorageItem } from "../types";
 
-type ArchiveFile = { name: string; bytes: Uint8Array };
+type ArchiveFile = { name: string; bytes: Uint8Array<ArrayBuffer> };
 
 export function getStorageDescendantIds(items: StorageItem[], rootId: string): Set<string> {
   const ids = new Set([rootId]);
@@ -44,7 +44,7 @@ export async function makeFolderArchive(folder: StorageItem, items: StorageItem[
   return createZip(files.length ? files : [{ name: "README.txt", bytes: new TextEncoder().encode(`Empty folder: ${folder.name}`) }]);
 }
 
-export async function getItemBytes(item: StorageItem): Promise<Uint8Array> {
+export async function getItemBytes(item: StorageItem): Promise<Uint8Array<ArrayBuffer>> {
   if (item.audioUrl) {
     const response = await fetch(item.audioUrl);
     if (!response.ok) throw new Error(`Unable to load ${item.audioUrl}: ${response.status}`);
@@ -66,7 +66,7 @@ export function downloadBlob(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function demoWaveBytes(): Uint8Array {
+function demoWaveBytes(): Uint8Array<ArrayBuffer> {
   const sampleRate = 22050;
   const sampleCount = sampleRate;
   const buffer = new ArrayBuffer(44 + sampleCount * 2);
@@ -84,8 +84,8 @@ function demoWaveBytes(): Uint8Array {
 }
 
 function createZip(files: ArchiveFile[]): Blob {
-  const localRecords: Uint8Array[] = [];
-  const centralRecords: Uint8Array[] = [];
+  const localRecords: Uint8Array<ArrayBuffer>[] = [];
+  const centralRecords: Uint8Array<ArrayBuffer>[] = [];
   const encoder = new TextEncoder();
   let offset = 0;
   for (const file of files) {
