@@ -102,6 +102,39 @@ export const studioApi = {
   getHealth: () => requestData<{ status: string; service: string }>(apiEndpoints.health),
   getProjects: () => requestData<Project[]>(apiEndpoints.projects),
   getProject: (projectId: string) => requestData<Project>(apiEndpoints.project(projectId)),
+  createProject: (payload: {
+    name: string;
+    description?: string;
+    detail?: string;
+    mood?: string;
+    color?: Project["color"];
+    icon?: string;
+    owner?: string;
+    bpm?: number;
+    musicalKey?: string;
+    status?: Project["status"];
+  }) =>
+    requestData<Project>(apiEndpoints.projects, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateProject: (
+    projectId: string,
+    payload: Partial<
+      Pick<
+        Project,
+        "name" | "description" | "detail" | "mood" | "color" | "icon" | "owner" | "bpm" | "musicalKey" | "status"
+      >
+    >,
+  ) =>
+    requestData<Project>(apiEndpoints.project(projectId), {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (projectId: string) =>
+    requestData<{ id: string; deleted: boolean }>(apiEndpoints.project(projectId), {
+      method: "DELETE",
+    }),
   getStorageItems: () => requestData<StorageItem[]>(apiEndpoints.storage),
   getProjectLogs: (projectId: string) => requestData<ProjectLog[]>(apiEndpoints.projectLogs(projectId)),
 

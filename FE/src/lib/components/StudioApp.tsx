@@ -702,6 +702,84 @@ export default function StudioApp() {
     }
   }
 
+  async function createProject(name: string) {
+    try {
+      const created = await studioApi.createProject({
+        name,
+        description: "",
+        detail: "Created just now",
+        mood: "New project",
+        color: "project-lilac",
+        icon: "✳",
+        owner: "Duc Anh",
+        bpm: 96,
+        musicalKey: "C major",
+        status: "Draft",
+      });
+      if (!mountedRef.current) return;
+      setProjectList((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+      setModal(null);
+      router.push(`/workspace/${created.id}/metadata`);
+      void syncProjectLogs(created.id);
+      showToast(`${created.name} is ready to make music`);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local project creation
+      const baseId = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `project-${Date.now()}`;
+      let id = baseId;
+      let suffix = 2;
+      while (projectList.some((project) => project.id === id)) id = `${baseId}-${suffix++}`;
+      const project: Project = { id, name, detail: "Created just now", tracks: initialTracks.length, mood: "New project", color: "project-lilac", icon: "✳", description: "", owner: "Duc Anh", createdAt: "Just now", updatedAt: "Just now", bpm: 96, musicalKey: "C major", status: "Draft" };
+      setProjectList((current) => [project, ...current.filter((item) => item.id !== id)]);
+      setLogs((current) => [{ id: `log-${Date.now()}`, projectId: id, action: "Project created", detail: `Started “${name}” from scratch`, user: "Duc Anh", createdAt: "Just now", type: "create" }, ...current]);
+      setModal(null);
+      router.push(`/workspace/${id}/metadata`);
+      showToast(`${name} is ready to make music`);
+    }
+  }
+
+  async function saveProjectMetadata(patch: Partial<Project>) {
+    const targetProject = currentProject;
+    const payload: Partial<
+      Pick<
+        Project,
+        "name" | "description" | "detail" | "mood" | "color" | "icon" | "owner" | "bpm" | "musicalKey" | "status"
+      >
+    > = {
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.description !== undefined ? { description: patch.description } : {}),
+      ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
+      ...(patch.mood !== undefined ? { mood: patch.mood } : {}),
+      ...(patch.color !== undefined ? { color: patch.color } : {}),
+      ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+      ...(patch.owner !== undefined ? { owner: patch.owner } : {}),
+      ...(patch.bpm !== undefined ? { bpm: patch.bpm } : {}),
+      ...(patch.musicalKey !== undefined ? { musicalKey: patch.musicalKey } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+    };
+    try {
+      const updated = await studioApi.updateProject(targetProject.id, payload);
+      if (!mountedRef.current) return;
+      setProjectList((current) => current.map((item) => item.id === updated.id ? updated : item));
+      void syncProjectLogs(targetProject.id);
+      showToast("Project details saved");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local update
+      setProjectList((current) => current.map((item) => item.id === targetProject.id ? { ...item, ...patch, updatedAt: "Just now", detail: "Updated just now" } : item));
+      addLog("Project metadata updated", `Saved project details for “${targetProject.name}”`, "edit");
+      showToast("Project details saved");
+    }
+  }
+
   return (
     <main className="app-shell">
       <aside className="sidebar">
@@ -744,11 +822,7 @@ export default function StudioApp() {
         {view !== "dashboard" && view !== "storage" && view !== "workspace" && view !== "api-guide" && view !== "ai-services" && <ProjectTabs active={tab} onSelect={(nextTab) => router.push(`/workspace/${currentProject.id}/${nextTab}`)} />}
         {view === "api-guide" && <ApiGuide />}
         {view === "ai-services" && <AIServiceManager services={aiServices} onChange={setAiServices} onDefaultChange={setSelectedServiceId} onToast={showToast} />}
-        {view === "metadata" && <MetadataPage project={currentProject} generatedClipsCount={clips.filter((clip) => clip.generation && (!clip.generation.projectId || clip.generation.projectId === currentProject.id)).length} onSave={(patch) => {
-          setProjectList((current) => current.map((item) => item.id === currentProject.id ? { ...item, ...patch, updatedAt: "Just now", detail: "Updated just now" } : item));
-          addLog("Project metadata updated", `Saved project details for “${currentProject.name}”`, "edit");
-          showToast("Project details saved");
-        }} />}
+        {view === "metadata" && <MetadataPage project={currentProject} generatedClipsCount={clips.filter((clip) => clip.generation && (!clip.generation.projectId || clip.generation.projectId === currentProject.id)).length} onSave={(patch) => { void saveProjectMetadata(patch); }} />}
         {view === "logs" && <LogsPage logs={logs.filter((log) => log.projectId === currentProject.id)} />}
         {view === "editor" && <EditorView projectName={projectName} tracks={tracks} clips={clips} sounds={sounds} selectedClip={selectedClip} setSelectedClip={setSelectedClip}
           playing={playing} setPlaying={setPlaying} bpm={bpm} setBpm={setBpm} snap={snap} setSnap={setSnap}
@@ -778,18 +852,7 @@ export default function StudioApp() {
           setSounds((current) => [{ name: sound, type: "Imported", duration, size: "353 KB", color: track.color }, ...current]);
         }
         setView("editor"); setModal(null); showToast(`${sound} added to your project`);
-      }} onCreate={(name) => {
-        const baseId = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `project-${Date.now()}`;
-        let id = baseId;
-        let suffix = 2;
-        while (projectList.some((project) => project.id === id)) id = `${baseId}-${suffix++}`;
-        const project: Project = { id, name, detail: "Created just now", tracks: initialTracks.length, mood: "New project", color: "project-lilac", icon: "✳", description: "", owner: "Duc Anh", createdAt: "Just now", updatedAt: "Just now", bpm: 96, musicalKey: "C major", status: "Draft" };
-        setProjectList((current) => [project, ...current.filter((item) => item.id !== id)]);
-        setLogs((current) => [{ id: `log-${Date.now()}`, projectId: id, action: "Project created", detail: `Started “${name}” from scratch`, user: "Duc Anh", createdAt: "Just now", type: "create" }, ...current]);
-        setModal(null);
-        router.push(`/workspace/${id}/metadata`);
-        showToast(`${name} is ready to make music`);
-      }} />}
+      }} onCreate={(name) => { void createProject(name); }} />}
       {toast && <div className="toast"><span className="toast-check"><Check size={14} /></span>{toast}</div>}
     </main>
   );
