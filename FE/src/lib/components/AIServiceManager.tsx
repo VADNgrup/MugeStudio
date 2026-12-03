@@ -112,11 +112,16 @@ export default function AIServiceManager({ services, onChange, onDefaultChange, 
     if (service.isDefault) { onToast("Choose another default service before removing this one"); return; }
     try {
       await studioApi.deleteAIService(service.id);
-    } catch {
-      // fallback to local state when backend is offline
+      onChange(services.filter((item) => item.id !== service.id));
+      onToast(`${service.name} removed`);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        onToast(err.message);
+        return;
+      }
+      onChange(services.filter((item) => item.id !== service.id));
+      onToast(`Backend offline: ${service.name} removed locally`);
     }
-    onChange(services.filter((item) => item.id !== service.id));
-    onToast(`${service.name} removed`);
   };
   const providerName = (provider: AIService["provider"]) =>
     provider === "dummy" ? "Dummy (Offline Demo)"
