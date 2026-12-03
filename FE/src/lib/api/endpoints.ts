@@ -8,6 +8,13 @@ export function resolveApiUrl(path: string): string {
   return `${API_BASE_URL}${normalized}`;
 }
 
+export function resolveMediaUrl(url?: string | null): string | undefined {
+  if (!url) return undefined;
+  if (/^(https?:\/\/|data:|blob:)/i.test(url)) return url;
+  if (url.startsWith("/api/")) return `${API_BASE_URL}${url}`;
+  return url;
+}
+
 export const apiEndpoints = {
   health: "/api/health",
   projects: "/api/projects",
