@@ -1,3 +1,4 @@
+import { resolveMediaUrl } from "../api/endpoints";
 import type { StorageItem } from "../types";
 
 type ArchiveFile = { name: string; bytes: Uint8Array<ArrayBuffer> };
@@ -45,9 +46,10 @@ export async function makeFolderArchive(folder: StorageItem, items: StorageItem[
 }
 
 export async function getItemBytes(item: StorageItem): Promise<Uint8Array<ArrayBuffer>> {
-  if (item.audioUrl) {
-    const response = await fetch(item.audioUrl);
-    if (!response.ok) throw new Error(`Unable to load ${item.audioUrl}: ${response.status}`);
+  const audioUrl = resolveMediaUrl(item.audioUrl);
+  if (audioUrl) {
+    const response = await fetch(audioUrl);
+    if (!response.ok) throw new Error(`Unable to load ${audioUrl}: ${response.status}`);
     return new Uint8Array(await response.arrayBuffer());
   }
   if (item.content?.startsWith("data:")) {

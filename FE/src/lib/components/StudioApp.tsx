@@ -50,7 +50,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import ApiGuide from "./ApiGuide";
 import AIServiceManager from "./AIServiceManager";
 import { studioApi } from "../api/client";
-import { resolveApiUrl } from "../api/endpoints";
+import { resolveMediaUrl } from "../api/endpoints";
 import { initialAIServices, initialClips, initialProjects, initialTracks, storedSounds } from "../data/seed";
 import { useStudioData } from "../hooks/use-studio-data";
 import { usePersistentState } from "../hooks/use-persistent-state";
@@ -335,7 +335,7 @@ export default function StudioApp() {
       }
 
       if (record.status === "succeeded" && record.result) {
-        const resolvedAudioUrl = resolveApiUrl(record.result.audioUrl);
+        const resolvedAudioUrl = resolveMediaUrl(record.result.audioUrl) ?? record.result.audioUrl;
         const completed: Clip = {
           ...clip,
           duration: formatClipDuration(record.result.durationSeconds ?? clipSettings.durationSeconds),
@@ -502,7 +502,7 @@ function AudioPreviewButton({ src, name, className = "" }: { src: string; name: 
   const togglePlayback = () => {
     let audio = audioRef.current;
     if (!audio) {
-      audio = new Audio(src);
+      audio = new Audio(resolveMediaUrl(src) ?? src);
       audio.onended = () => setPlaying(false);
       audio.onerror = () => setPlaying(false);
       audioRef.current = audio;
@@ -602,14 +602,15 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
       const track = tracksAtStart.find((item) => item.id === clip.trackId);
       return track && !track.muted && (!activeSoloTracks.size || activeSoloTracks.has(track.id)) && (clip.audioUrl || clip.generation?.audioUrl || clip.generation);
     });
-    const audioUrls = [...new Set(playableClips.map((clip) => clip.audioUrl ?? clip.generation?.audioUrl ?? (clip.generation ? demoAudioForInstrument(clip.generation.settings.instrument) : "" )).filter(Boolean))];
+    const audioUrls = [...new Set(playableClips.map((clip) => resolveMediaUrl(clip.audioUrl ?? clip.generation?.audioUrl ?? (clip.generation ? demoAudioForInstrument(clip.generation.settings.instrument) : "")) ?? "").filter(Boolean))];
     const loadBuffer = async (url: string) => {
-      const cached = audioBuffersRef.current.get(url);
+      const resolvedUrl = resolveMediaUrl(url) ?? url;
+      const cached = audioBuffersRef.current.get(resolvedUrl);
       if (cached) return cached;
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`Could not load audio: ${url}`);
+      const response = await fetch(resolvedUrl);
+      if (!response.ok) throw new Error(`Could not load audio: ${resolvedUrl}`);
       const buffer = await context.decodeAudioData(await response.arrayBuffer());
-      audioBuffersRef.current.set(url, buffer);
+      audioBuffersRef.current.set(resolvedUrl, buffer);
       return buffer;
     };
     const scheduleArrangement = async () => {
@@ -628,7 +629,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
         for (const clip of playableClips) {
           const track = tracksAtStart.find((item) => item.id === clip.trackId);
           if (!track) continue;
-          const url = clip.audioUrl ?? clip.generation?.audioUrl ?? (clip.generation ? demoAudioForInstrument(clip.generation.settings.instrument) : "");
+          const url = resolveMediaUrl(clip.audioUrl ?? clip.generation?.audioUrl ?? (clip.generation ? demoAudioForInstrument(clip.generation.settings.instrument) : "")) ?? "";
           const buffer = buffers.get(url);
           if (!buffer) continue;
           const clipStartSeconds = clip.start / 100 * timelineDurationSeconds;
