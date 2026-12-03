@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import Settings, settings
 from app.db.bootstrap import ensure_runtime_storage
 from app.http_utils import register_exception_handlers
-from app.routers import ai_services, generations, projects, storage
+from app.routers import ai_services, editor, generations, projects, storage
 
 
 def _make_lifespan(cfg: Settings):
@@ -69,6 +69,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     app.include_router(generations.router)
     app.include_router(storage.router)
     app.include_router(projects.router)
+    app.include_router(editor.router)
 
     return app
 

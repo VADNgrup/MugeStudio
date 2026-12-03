@@ -5,7 +5,9 @@ import type {
   GenerationStatus,
   Project,
   ProjectLog,
+  SoundColor,
   StorageItem,
+  Track,
 } from "../types";
 
 type DataResponse<T> = { data: T };
@@ -66,6 +68,23 @@ export type GenerationRecord = {
     key?: string;
     waveformPeaks?: number[];
   };
+};
+
+export type BackendClipRecord = {
+  id: string;
+  projectId: string;
+  trackId: string;
+  assetId: string;
+  name: string;
+  startMs: number;
+  durationMs: number;
+  trimStartMs: number;
+  trimEndMs: number;
+  volume: number;
+  fadeInMs: number;
+  fadeOutMs: number;
+  color: SoundColor;
+  audioUrl: string;
 };
 
 async function requestData<T>(endpoint: string, init?: RequestInit): Promise<T> {
@@ -187,6 +206,114 @@ export const studioApi = {
   getStorageDownloadUrl: (itemId: string) =>
     resolveApiUrl(`/api/storage/items/${encodeURIComponent(itemId)}/download`),
   getProjectLogs: (projectId: string) => requestData<ProjectLog[]>(apiEndpoints.projectLogs(projectId)),
+
+  getProjectTracks: (projectId: string) =>
+    requestData<Track[]>(`${apiEndpoints.project(projectId)}/tracks`),
+  createTrack: (
+    projectId: string,
+    payload: {
+      name: string;
+      kind?: Track["kind"];
+      color?: Track["color"];
+      volume?: number;
+      muted?: boolean;
+      solo?: boolean;
+    },
+  ) =>
+    requestData<Track>(`${apiEndpoints.project(projectId)}/tracks`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateTrack: (
+    projectId: string,
+    trackId: string,
+    payload: Partial<Pick<Track, "name" | "kind" | "color" | "volume" | "muted" | "solo">>,
+  ) =>
+    requestData<Track>(`${apiEndpoints.project(projectId)}/tracks/${encodeURIComponent(trackId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteTrack: (projectId: string, trackId: string) =>
+    requestData<{ id: string; deleted: boolean }>(
+      `${apiEndpoints.project(projectId)}/tracks/${encodeURIComponent(trackId)}`,
+      {
+        method: "DELETE",
+      },
+    ),
+
+  getProjectClips: (projectId: string) =>
+    requestData<BackendClipRecord[]>(`${apiEndpoints.project(projectId)}/clips`),
+  createClip: (
+    projectId: string,
+    payload: {
+      trackId: string;
+      assetId?: string;
+      fileId?: string;
+      name?: string;
+      startMs?: number;
+      durationMs?: number;
+      volume?: number;
+      fadeInMs?: number;
+      fadeOutMs?: number;
+      color?: SoundColor;
+    },
+  ) =>
+    requestData<BackendClipRecord>(`${apiEndpoints.project(projectId)}/clips`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateClip: (
+    projectId: string,
+    clipId: string,
+    payload: {
+      trackId?: string;
+      name?: string;
+      startMs?: number;
+      durationMs?: number;
+      volume?: number;
+      fadeInMs?: number;
+      fadeOutMs?: number;
+      color?: SoundColor;
+    },
+  ) =>
+    requestData<BackendClipRecord>(
+      `${apiEndpoints.project(projectId)}/clips/${encodeURIComponent(clipId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
+  duplicateClip: (projectId: string, clipId: string, payload?: { startMs?: number }) =>
+    requestData<BackendClipRecord>(
+      `${apiEndpoints.project(projectId)}/clips/${encodeURIComponent(clipId)}/duplicate`,
+      {
+        method: "POST",
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      },
+    ),
+  deleteClip: (projectId: string, clipId: string) =>
+    requestData<{ id: string; deleted: boolean }>(
+      `${apiEndpoints.project(projectId)}/clips/${encodeURIComponent(clipId)}`,
+      {
+        method: "DELETE",
+      },
+    ),
+  exportProjectMix: (
+    projectId: string,
+    payload?: { format?: string; sampleRate?: number; bitDepth?: number },
+  ) =>
+    requestData<{
+      exportId: string;
+      projectId: string;
+      status: string;
+      format: string;
+      sampleRate: number;
+      bitDepth: number;
+      clipCount: number;
+    }>(`${apiEndpoints.project(projectId)}/exports`, {
+      method: "POST",
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+    }),
 
   getAIServices: () => requestData<AIService[]>(apiEndpoints.aiServices),
   createAIService: (body: {

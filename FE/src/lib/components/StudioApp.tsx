@@ -50,13 +50,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import ApiGuide from "./ApiGuide";
 import AIServiceManager from "./AIServiceManager";
 import { ApiClientError, studioApi } from "../api/client";
-import type { GenerationRecord } from "../api/client";
+import type { BackendClipRecord, GenerationRecord } from "../api/client";
 import { resolveMediaUrl } from "../api/endpoints";
 import { initialAIServices, initialClips, initialProjects, initialTracks, storedSounds } from "../data/seed";
 import { useStudioData } from "../hooks/use-studio-data";
 import { usePersistentState } from "../hooks/use-persistent-state";
 import { downloadBlob as triggerDownload, formatStorageSize, getItemBytes, getStorageDescendantIds, hasSiblingName, makeFolderArchive } from "../storage/files";
-import type { AIService, Clip, GenerationSettings, Project, ProjectLog, StorageItem, StoredSound, Track } from "../types";
+import type { AIService, Clip, GenerationSettings, Project, ProjectLog, SoundColor, StorageItem, StoredSound, Track } from "../types";
 
 type View = "editor" | "generate" | "storage" | "dashboard" | "workspace" | "metadata" | "logs" | "api-guide" | "ai-services";
 type GenerateMode = "prompt" | "reference" | "hum";
@@ -100,6 +100,59 @@ function parseClipDuration(duration: string) {
   const [clock, fraction] = duration.split(".");
   const [minutes, seconds] = clock.split(":").map(Number);
   return (minutes || 0) * 60 + (seconds || 0) + (fraction ? Number(`0.${fraction}`) : 0);
+}
+
+const timelineDurationMs = timelineDurationSeconds * 1000;
+const defaultFadeMs = 500;
+
+function normalizeSoundColor(color?: string): SoundColor {
+  return (colorNames as readonly string[]).includes(color ?? "") ? (color as SoundColor) : "blue";
+}
+
+function timelinePercentToMs(percent: number): number {
+  return Math.max(0, Math.round((percent / 100) * timelineDurationMs));
+}
+
+function msToTimelinePercent(ms: number): number {
+  return Math.max(0, Math.min(100, Math.round(((ms / timelineDurationMs) * 100) * 10) / 10));
+}
+
+function clipDurationMs(clip: Pick<Clip, "duration" | "width">): number {
+  const seconds = parseClipDuration(clip.duration);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.max(100, Math.round(seconds * 1000));
+  }
+  return Math.max(100, timelinePercentToMs(clip.width));
+}
+
+function mapBackendClipToClip(record: BackendClipRecord, existing?: Clip): Clip {
+  const durationMs = Math.max(100, record.durationMs);
+  const start = msToTimelinePercent(record.startMs);
+  const width = Math.max(3, Math.min(100, msToTimelinePercent(durationMs)));
+  const audioUrl = resolveMediaUrl(record.audioUrl) ?? existing?.audioUrl;
+  return {
+    ...(existing ?? {}),
+    id: record.id,
+    name: record.name,
+    trackId: record.trackId,
+    start,
+    width,
+    color: normalizeSoundColor(record.color),
+    duration: formatClipDuration(durationMs / 1000),
+    volume: record.volume,
+    fadeIn: record.fadeInMs > 0,
+    fadeOut: record.fadeOutMs > 0,
+    audioUrl,
+    ...(existing?.generation ? { generation: existing.generation } : {}),
+  };
+}
+
+function mergeBackendClips(currentClips: Clip[], remoteClips: BackendClipRecord[]): Clip[] {
+  const existingById = new Map(currentClips.map((clip) => [clip.id, clip]));
+  const remoteIds = new Set(remoteClips.map((record) => record.id));
+  const hydrated = remoteClips.map((record) => mapBackendClipToClip(record, existingById.get(record.id)));
+  const preservedGenerated = currentClips.filter((clip) => Boolean(clip.generation) && !remoteIds.has(clip.id));
+  return [...hydrated, ...preservedGenerated];
 }
 
 function ensureProjectStorageFolder(items: StorageItem[], projectId: string, projectName: string) {
@@ -352,11 +405,15 @@ export default function StudioApp() {
   const selected = clips.find((clip) => clip.id === selectedClip);
   useEffect(() => setBpm(currentProject.bpm), [currentProject.id, currentProject.bpm]);
   const setClipsRef = useRef(setClips);
+  const setTracksRef = useRef(setTracks);
   const tracksRef = useRef(tracks);
+  const clipsRef = useRef(clips);
   useEffect(() => {
     setClipsRef.current = setClips;
+    setTracksRef.current = setTracks;
     tracksRef.current = tracks;
-  }, [setClips, tracks]);
+    clipsRef.current = clips;
+  }, [setClips, setTracks, tracks, clips]);
   const isProjectView = view === "metadata" || view === "generate" || view === "editor" || view === "logs";
   const targetProjectId = pathname.split("/")[2] || currentProject.id;
   useEffect(() => {
@@ -377,6 +434,31 @@ export default function StudioApp() {
       });
     return () => { cancelled = true; };
   }, [isProjectView, targetProjectId, setProjectList]);
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.allSettled([
+      studioApi.getProjectTracks(currentProject.id),
+      studioApi.getProjectClips(currentProject.id),
+    ]).then(([tracksResult, clipsResult]) => {
+      if (cancelled) return;
+      if (tracksResult.status === "fulfilled" && Array.isArray(tracksResult.value)) {
+        const normalizedTracks: Track[] = tracksResult.value.map((track) => ({
+          id: track.id,
+          name: track.name,
+          kind: track.kind,
+          color: normalizeSoundColor(track.color),
+          volume: track.volume,
+          muted: track.muted,
+          solo: track.solo,
+        }));
+        setTracksRef.current(normalizedTracks);
+      }
+      if (clipsResult.status === "fulfilled" && Array.isArray(clipsResult.value)) {
+        setClipsRef.current((current) => mergeBackendClips(current, clipsResult.value));
+      }
+    });
+    return () => { cancelled = true; };
+  }, [currentProject.id]);
   useEffect(() => {
     let cancelled = false;
     studioApi.listProjectGenerations(currentProject.id)
@@ -460,26 +542,285 @@ export default function StudioApp() {
     });
   }, [clips, currentProject.id, currentProject.name, storageItems, setStorageItems]);
 
-  function addTrack() {
-    const id = `track-${Date.now()}`;
-    setTracks((current) => [...current, {
-      id, name: `New track ${current.length - 4}`, kind: "audio",
-      color: colorNames[current.length % colorNames.length], volume: 80, muted: false, solo: false,
-    }]);
-    setProjectList((current) => current.map((project) => project.id === currentProject.id ? { ...project, tracks: tracks.length + 1 } : project));
-    addLog("Track added", "Added a new audio track to the arrangement", "edit");
-    showToast("Track added to your arrangement");
+  async function addTrack() {
+    const nextNumber = tracksRef.current.length + 1;
+    const name = `New track ${nextNumber}`;
+    const color = colorNames[tracksRef.current.length % colorNames.length];
+    try {
+      const created = await studioApi.createTrack(currentProject.id, {
+        name,
+        kind: "audio",
+        color,
+        volume: 80,
+        muted: false,
+        solo: false,
+      });
+      if (!mountedRef.current) return;
+      const normalized: Track = {
+        id: created.id,
+        name: created.name,
+        kind: created.kind,
+        color: normalizeSoundColor(created.color),
+        volume: created.volume,
+        muted: created.muted,
+        solo: created.solo,
+      };
+      setTracks((current) => [...current.filter((item) => item.id !== normalized.id), normalized]);
+      setProjectList((current) => current.map((project) => project.id === currentProject.id ? { ...project, tracks: tracksRef.current.length + 1 } : project));
+      addLog("Track added", `Added “${normalized.name}” to the arrangement`, "edit");
+      showToast("Track added to your arrangement");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local track creation
+      const id = `track-${Date.now()}`;
+      setTracks((current) => [...current, {
+        id, name, kind: "audio", color, volume: 80, muted: false, solo: false,
+      }]);
+      setProjectList((current) => current.map((project) => project.id === currentProject.id ? { ...project, tracks: tracksRef.current.length + 1 } : project));
+      addLog("Track added", "Added a new audio track to the arrangement", "edit");
+      showToast("Track added to your arrangement");
+    }
   }
 
-  function duplicateClip() {
+  async function handleUpdateTrack(id: string, patch: Partial<Track>) {
+    const previousTrack = tracksRef.current.find((track) => track.id === id);
+    setTracks((current) => current.map((track) => track.id === id ? { ...track, ...patch } : track));
+    const payload: Partial<Pick<Track, "name" | "kind" | "color" | "volume" | "muted" | "solo">> = {
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+      ...(patch.color !== undefined ? { color: patch.color } : {}),
+      ...(patch.volume !== undefined ? { volume: patch.volume } : {}),
+      ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
+      ...(patch.solo !== undefined ? { solo: patch.solo } : {}),
+    };
+    if (Object.keys(payload).length === 0) return;
+    try {
+      const updated = await studioApi.updateTrack(currentProject.id, id, payload);
+      if (!mountedRef.current) return;
+      setTracks((current) => current.map((track) => track.id === updated.id ? {
+        ...track,
+        name: updated.name,
+        kind: updated.kind,
+        color: normalizeSoundColor(updated.color),
+        volume: updated.volume,
+        muted: updated.muted,
+        solo: updated.solo,
+      } : track));
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        if (previousTrack) {
+          setTracks((current) => current.map((track) => track.id === id ? previousTrack : track));
+        }
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): keep optimistic local update
+    }
+  }
+
+  async function handleAddClip(clip: Clip) {
+    try {
+      const created = await studioApi.createClip(currentProject.id, {
+        trackId: clip.trackId,
+        name: clip.name,
+        startMs: timelinePercentToMs(clip.start),
+        durationMs: clipDurationMs(clip),
+        volume: clip.volume ?? 80,
+        fadeInMs: clip.fadeIn ? defaultFadeMs : 0,
+        fadeOutMs: clip.fadeOut ? defaultFadeMs : 0,
+        color: clip.color,
+      });
+      if (!mountedRef.current) return;
+      const mapped = mapBackendClipToClip(created, clip);
+      setClips((current) => [...current.filter((item) => item.id !== mapped.id), mapped]);
+      setSelectedClip(mapped.id);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local clip addition
+      setClips((current) => [...current, clip]);
+      setSelectedClip(clip.id);
+    }
+  }
+
+  async function handleUpdateClip(id: string, patch: Partial<Clip>) {
+    const previousClip = clipsRef.current.find((clip) => clip.id === id);
+    setClips((current) => current.map((clip) => clip.id === id ? { ...clip, ...patch } : clip));
+    const payload: {
+      trackId?: string;
+      name?: string;
+      startMs?: number;
+      durationMs?: number;
+      volume?: number;
+      fadeInMs?: number;
+      fadeOutMs?: number;
+      color?: SoundColor;
+    } = {};
+    if (patch.trackId !== undefined) payload.trackId = patch.trackId;
+    if (patch.name !== undefined) payload.name = patch.name;
+    if (patch.start !== undefined) payload.startMs = timelinePercentToMs(patch.start);
+    if (patch.duration !== undefined) {
+      const seconds = parseClipDuration(patch.duration);
+      payload.durationMs = Number.isFinite(seconds) && seconds > 0
+        ? Math.max(100, Math.round(seconds * 1000))
+        : Math.max(100, timelinePercentToMs(patch.width ?? previousClip?.width ?? 20));
+    } else if (patch.width !== undefined) {
+      payload.durationMs = Math.max(100, timelinePercentToMs(patch.width));
+    }
+    if (patch.volume !== undefined) payload.volume = patch.volume;
+    if (patch.fadeIn !== undefined) payload.fadeInMs = patch.fadeIn ? defaultFadeMs : 0;
+    if (patch.fadeOut !== undefined) payload.fadeOutMs = patch.fadeOut ? defaultFadeMs : 0;
+    if (patch.color !== undefined) payload.color = patch.color;
+    if (Object.keys(payload).length === 0) return;
+    try {
+      const updated = await studioApi.updateClip(currentProject.id, id, payload);
+      if (!mountedRef.current) return;
+      setClips((current) => current.map((clip) => clip.id === updated.id ? mapBackendClipToClip(updated, clip) : clip));
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        if (previousClip) {
+          setClips((current) => current.map((clip) => clip.id === id ? previousClip : clip));
+        }
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): keep optimistic local update
+    }
+  }
+
+  async function duplicateClip() {
     if (!selected) return;
     const start = findAvailableClipStart(selected.start + selected.width + 2, selected.width, clips.filter((clip) => clip.trackId === selected.trackId), selected.id, snap);
     if (start === null) { showToast("No free space on this track / トラックに空きがありません"); return; }
-    const { generation: _generation, ...arrangementClip } = selected;
-    const duplicate = { ...arrangementClip, id: `clip-${Date.now()}`, name: `${selected.name} copy`, start };
-    setClips((current) => [...current, duplicate]);
-    setSelectedClip(duplicate.id);
-    showToast("Clip duplicated");
+    try {
+      const duplicated = await studioApi.duplicateClip(currentProject.id, selected.id, {
+        startMs: timelinePercentToMs(start),
+      });
+      if (!mountedRef.current) return;
+      const mapped = mapBackendClipToClip(duplicated);
+      setClips((current) => [...current.filter((item) => item.id !== mapped.id), mapped]);
+      setSelectedClip(mapped.id);
+      showToast("Clip duplicated");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local duplicate
+      const { generation: _generation, ...arrangementClip } = selected;
+      const duplicate = { ...arrangementClip, id: `clip-${Date.now()}`, name: `${selected.name} copy`, start };
+      setClips((current) => [...current, duplicate]);
+      setSelectedClip(duplicate.id);
+      showToast("Clip duplicated");
+    }
+  }
+
+  async function deleteSelectedClip() {
+    if (!selected) return;
+    const clipIdToDelete = selected.id;
+    try {
+      await studioApi.deleteClip(currentProject.id, clipIdToDelete);
+      if (!mountedRef.current) return;
+      setClips((current) => current.filter((clip) => clip.id !== clipIdToDelete));
+      setSelectedClip("");
+      showToast("Clip removed from arrangement");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local delete
+      setClips((current) => current.filter((clip) => clip.id !== clipIdToDelete));
+      setSelectedClip("");
+      showToast("Clip removed from arrangement");
+    }
+  }
+
+  async function handleImportSound(sound: string) {
+    const track = tracks[tracks.length - 1] ?? initialTracks[0];
+    const librarySound = sounds.find((item) => item.name === sound);
+    const duration = librarySound?.duration ?? "0:08";
+    const durationSeconds = parseClipDuration(duration) || 8;
+    const width = Math.max(3, Math.min(100, (durationSeconds / timelineDurationSeconds) * 100));
+    const start = findAvailableClipStart(4, width, clips.filter((clip) => clip.trackId === track.id), "", true) ?? 0;
+    try {
+      const created = await studioApi.createClip(currentProject.id, {
+        trackId: track.id,
+        name: sound,
+        startMs: timelinePercentToMs(start),
+        durationMs: Math.max(100, Math.round(durationSeconds * 1000)),
+        volume: 80,
+        fadeInMs: 0,
+        fadeOutMs: 0,
+        color: track.color,
+      });
+      if (!mountedRef.current) return;
+      const mapped = mapBackendClipToClip(created);
+      setClips((current) => [...current.filter((item) => item.id !== mapped.id), mapped]);
+      setSelectedClip(mapped.id);
+      addLog("Sound imported", `Added “${sound}” to the arrangement`, "import");
+      if (!sounds.some((item) => item.name === sound)) {
+        setSounds((current) => [{ name: sound, type: "Imported", duration, size: "353 KB", color: track.color, audioUrl: mapped.audioUrl }, ...current]);
+      }
+      setView("editor");
+      setModal(null);
+      showToast(`${sound} added to your project`);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local import
+      const localClip: Clip = {
+        id: `import-${Date.now()}`,
+        name: sound,
+        trackId: track.id,
+        start,
+        width,
+        color: track.color,
+        duration,
+        ...(librarySound && soundAudioUrl(librarySound) ? { audioUrl: soundAudioUrl(librarySound) } : {}),
+      };
+      setClips((current) => [...current, localClip]);
+      setSelectedClip(localClip.id);
+      addLog("Sound imported", `Added “${sound}” to the arrangement`, "import");
+      if (!sounds.some((item) => item.name === sound)) {
+        setSounds((current) => [{ name: sound, type: "Imported", duration, size: "353 KB", color: track.color }, ...current]);
+      }
+      setView("editor");
+      setModal(null);
+      showToast(`${sound} added to your project`);
+    }
+  }
+
+  async function handleExportMix() {
+    try {
+      const exported = await studioApi.exportProjectMix(currentProject.id);
+      if (!mountedRef.current) return;
+      showToast(`Exported ${exported.format.toUpperCase()} mix (${exported.clipCount} clips)`);
+      void syncProjectLogs(currentProject.id);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local toast
+      addLog("Project exported", `Exported mixdown for “${currentProject.name}”`, "export");
+      showToast("Mixdown is ready to export");
+    }
   }
 
   async function generateClip(settings: GenerationSettings) {
@@ -826,12 +1167,12 @@ export default function StudioApp() {
         {view === "logs" && <LogsPage logs={logs.filter((log) => log.projectId === currentProject.id)} />}
         {view === "editor" && <EditorView projectName={projectName} tracks={tracks} clips={clips} sounds={sounds} selectedClip={selectedClip} setSelectedClip={setSelectedClip}
           playing={playing} setPlaying={setPlaying} bpm={bpm} setBpm={setBpm} snap={snap} setSnap={setSnap}
-          onGenerate={() => setView("generate")} onAddTrack={addTrack} onDuplicate={duplicateClip}
-          onDelete={() => { if (!selected) return; setClips((current) => current.filter((clip) => clip.id !== selected.id)); setSelectedClip(""); showToast("Clip removed from arrangement"); }}
-          onImport={() => setModal("import")} showToast={showToast}
-          updateTrack={(id, patch) => setTracks((current) => current.map((track) => track.id === id ? { ...track, ...patch } : track))}
-          updateClip={(id, patch) => setClips((current) => current.map((clip) => clip.id === id ? { ...clip, ...patch } : clip))}
-          addClip={(clip) => setClips((current) => [...current, clip])} />}
+          onGenerate={() => setView("generate")} onAddTrack={() => { void addTrack(); }} onDuplicate={() => { void duplicateClip(); }}
+          onDelete={() => { void deleteSelectedClip(); }}
+          onImport={() => setModal("import")} onExport={() => { void handleExportMix(); }} showToast={showToast}
+          updateTrack={(id, patch) => { void handleUpdateTrack(id, patch); }}
+          updateClip={(id, patch) => { void handleUpdateClip(id, patch); }}
+          addClip={(clip) => { void handleAddClip(clip); }} />}
         {view === "generate" && <GenerateView projectId={currentProject.id} mode={generateMode} setMode={setGenerateMode} prompt={prompt} setPrompt={setPrompt}
           services={aiServices} selectedServiceId={activeService?.id ?? ""} onSelectService={setSelectedServiceId} clips={clips} generating={generating}
           onManageServices={() => setView("ai-services")} onGenerate={generateClip} onUpdateClip={updateGeneratedClip} onCancelClip={cancelGeneratedClip}
@@ -840,19 +1181,7 @@ export default function StudioApp() {
         {view === "dashboard" && <DashboardView projects={projectList} logs={logs} setView={setView} openProject={(id) => router.push(`/workspace/${id}/metadata`)} onCreate={() => setModal("project")} showToast={showToast} />}
       </section>
 
-      {modal && <Modal type={modal} sounds={sounds} projects={projectList} onClose={() => setModal(null)} onImport={(sound) => {
-        const track = tracks[tracks.length - 1] ?? initialTracks[0];
-        const librarySound = sounds.find((item) => item.name === sound);
-        const duration = librarySound?.duration ?? "0:08";
-        const width = 18;
-        const start = findAvailableClipStart(4, width, clips.filter((clip) => clip.trackId === track.id), "", true) ?? 0;
-        setClips((current) => [...current, { id: `import-${Date.now()}`, name: sound, trackId: track.id, start, width, color: track.color, duration, ...(librarySound && soundAudioUrl(librarySound) ? { audioUrl: soundAudioUrl(librarySound) } : {}) }]);
-        addLog("Sound imported", `Added “${sound}” to the arrangement`, "import");
-        if (!sounds.some((item) => item.name === sound)) {
-          setSounds((current) => [{ name: sound, type: "Imported", duration, size: "353 KB", color: track.color }, ...current]);
-        }
-        setView("editor"); setModal(null); showToast(`${sound} added to your project`);
-      }} onCreate={(name) => { void createProject(name); }} />}
+      {modal && <Modal type={modal} sounds={sounds} projects={projectList} onClose={() => setModal(null)} onImport={(sound) => { void handleImportSound(sound); }} onCreate={(name) => { void createProject(name); }} />}
       {toast && <div className="toast"><span className="toast-check"><Check size={14} /></span>{toast}</div>}
     </main>
   );
@@ -884,10 +1213,10 @@ function AudioPreviewButton({ src, name, className = "" }: { src: string; name: 
   return <button type="button" className={className} aria-label={`${playing ? "Pause" : "Play"} ${name}`} title={`${playing ? "Pause" : "Preview"} ${name}`} onClick={togglePlayback}>{playing ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}</button>;
 }
 
-function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelectedClip, playing, setPlaying, bpm, setBpm, snap, setSnap, onGenerate, onAddTrack, onDuplicate, onDelete, onImport, showToast, updateTrack, updateClip, addClip }: {
+function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelectedClip, playing, setPlaying, bpm, setBpm, snap, setSnap, onGenerate, onAddTrack, onDuplicate, onDelete, onImport, onExport, showToast, updateTrack, updateClip, addClip }: {
   projectName: string; tracks: Track[]; clips: Clip[]; sounds: StoredSound[]; selectedClip: string; setSelectedClip: (id: string) => void; playing: boolean; setPlaying: (value: boolean) => void;
   bpm: number; setBpm: (value: number) => void; snap: boolean; setSnap: (value: boolean) => void; onGenerate: () => void; onAddTrack: () => void;
-  onDuplicate: () => void; onDelete: () => void; onImport: () => void; showToast: (message: string) => void;
+  onDuplicate: () => void; onDelete: () => void; onImport: () => void; onExport: () => void; showToast: (message: string) => void;
   updateTrack: (id: string, patch: Partial<Track>) => void; updateClip: (id: string, patch: Partial<Clip>) => void; addClip: (clip: Clip) => void;
 }) {
   const selected = clips.find((clip) => clip.id === selectedClip);
@@ -1128,7 +1457,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
   const playheadX = timelineGeometry.left + timelineGeometry.width * playheadPercent / 100;
   return <div className="page-content studio-page">
     <div className="page-heading studio-heading"><div><div className="eyebrow"><span className="live-dot" /> YOUR STUDIO <span className="heading-slash">/</span> PROJECT 01</div><h1>{projectName} <button className="title-more" onClick={() => showToast("Project options")}><ChevronDown size={18} /></button></h1><p>A little late-night magic, one layer at a time.</p></div>
-      <div className="heading-actions"><button className="button button-quiet" onClick={onImport}><Folder size={16} /> Import sound</button><button className="button button-dark" onClick={() => showToast("Mixdown is ready to export")}><Upload size={15} /> Export mix</button></div>
+      <div className="heading-actions"><button className="button button-quiet" onClick={onImport}><Folder size={16} /> Import sound</button><button className="button button-dark" onClick={onExport}><Upload size={15} /> Export mix</button></div>
     </div>
         <div className="studio-status-line"><span className="saved-status"><Check size={13} /> All changes saved</span></div>
     <div className="transport-bar">
