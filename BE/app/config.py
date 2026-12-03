@@ -17,17 +17,50 @@ def _resolve_from_root(raw_path: str) -> Path:
     return (BE_ROOT / candidate).resolve()
 
 
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
+
+
+def parse_cors_origins(raw_value: str | None) -> tuple[str, ...]:
+    if not raw_value:
+        return DEFAULT_CORS_ORIGINS
+    origins = tuple(
+        origin.strip().rstrip("/")
+        for origin in raw_value.split(",")
+        if origin.strip()
+    )
+    return origins or DEFAULT_CORS_ORIGINS
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str
     port: int
-    cors_origin: str
     data_dir: Path
     audio_dir: Path
     db_path: Path
     template_db_path: Path
     demo_audio_source_dir: Path
     acestep_base_url: str
+    cors_origins: tuple[str, ...] = ()
+    cors_origin: str = ""
+
+    def __post_init__(self) -> None:
+        if self.cors_origins:
+            normalized = tuple(
+                origin.strip().rstrip("/")
+                for origin in self.cors_origins
+                if origin.strip()
+            ) or DEFAULT_CORS_ORIGINS
+        elif self.cors_origin.strip():
+            normalized = parse_cors_origins(self.cors_origin)
+        else:
+            normalized = DEFAULT_CORS_ORIGINS
+
+        object.__setattr__(self, "cors_origins", normalized)
+        object.__setattr__(self, "cors_origin", normalized[0])
 
 
 def load_settings() -> Settings:
@@ -44,11 +77,16 @@ def load_settings() -> Settings:
     demo_audio_source_dir = _resolve_from_root(
         os.getenv("MUGE_DEMO_AUDIO_SOURCE_DIR", "../FE/public/demo-audio")
     )
+    raw_cors_origins = (
+        os.getenv("CORS_ORIGINS", "").strip()
+        or os.getenv("CORS_ORIGIN", "").strip()
+    )
+    cors_origins = parse_cors_origins(raw_cors_origins)
 
     return Settings(
         host=os.getenv("HOST", "127.0.0.1"),
         port=int(os.getenv("PORT", "8000")),
-        cors_origin=os.getenv("CORS_ORIGIN", "http://localhost:3000"),
+        cors_origins=cors_origins,
         data_dir=data_dir,
         audio_dir=audio_dir,
         db_path=db_path,

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import resolve_safe_audio_path
+from app.config import load_settings, resolve_safe_audio_path
 from app.main import create_app
 
 
@@ -17,6 +17,54 @@ def test_health_endpoint_returns_ok() -> None:
     assert payload["data"]["status"] == "ok"
     assert payload["data"]["service"] == "mugestudio-backend"
     assert "sqlite" in payload["data"]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["http://localhost:3000", "http://127.0.0.1:3000"],
+)
+def test_cors_allows_default_local_origins(
+    origin: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ORIGIN", raising=False)
+    client = TestClient(create_app(load_settings()))
+
+    preflight = client.options(
+        "/api/health",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == origin
+
+    res = client.get("/api/health", headers={"Origin": origin})
+    assert res.status_code == 200
+    assert res.headers.get("access-control-allow-origin") == origin
+
+
+def test_cors_loads_multiple_origins_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    monkeypatch.setenv(
+        "CORS_ORIGIN", "http://localhost:3000, http://127.0.0.1:3000/"
+    )
+    cfg = load_settings()
+    assert cfg.cors_origins == (
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    )
+    assert cfg.cors_origin == "http://localhost:3000"
+
+    monkeypatch.setenv("CORS_ORIGINS", "http://example.local:3000,http://127.0.0.1:4000")
+    cfg_primary = load_settings()
+    assert cfg_primary.cors_origins == (
+        "http://example.local:3000",
+        "http://127.0.0.1:4000",
+    )
 
 
 def test_unknown_route_returns_standard_404_envelope() -> None:
