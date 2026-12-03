@@ -357,6 +357,26 @@ export default function StudioApp() {
     setClipsRef.current = setClips;
     tracksRef.current = tracks;
   }, [setClips, tracks]);
+  const isProjectView = view === "metadata" || view === "generate" || view === "editor" || view === "logs";
+  const targetProjectId = pathname.split("/")[2] || currentProject.id;
+  useEffect(() => {
+    if (!isProjectView || !targetProjectId) return;
+    let cancelled = false;
+    studioApi.getProject(targetProjectId)
+      .then((remoteProject) => {
+        if (cancelled || !remoteProject?.id) return;
+        setProjectList((current) => {
+          const exists = current.some((item) => item.id === remoteProject.id);
+          return exists
+            ? current.map((item) => (item.id === remoteProject.id ? remoteProject : item))
+            : [remoteProject, ...current];
+        });
+      })
+      .catch(() => {
+        // Backend offline or 404: keep local project metadata
+      });
+    return () => { cancelled = true; };
+  }, [isProjectView, targetProjectId, setProjectList]);
   useEffect(() => {
     let cancelled = false;
     studioApi.listProjectGenerations(currentProject.id)
@@ -695,7 +715,7 @@ export default function StudioApp() {
         {view !== "dashboard" && view !== "storage" && view !== "workspace" && view !== "api-guide" && view !== "ai-services" && <ProjectTabs active={tab} onSelect={(nextTab) => router.push(`/workspace/${currentProject.id}/${nextTab}`)} />}
         {view === "api-guide" && <ApiGuide />}
         {view === "ai-services" && <AIServiceManager services={aiServices} onChange={setAiServices} onDefaultChange={setSelectedServiceId} onToast={showToast} />}
-        {view === "metadata" && <MetadataPage project={currentProject} onSave={(patch) => {
+        {view === "metadata" && <MetadataPage project={currentProject} generatedClipsCount={clips.filter((clip) => clip.generation && (!clip.generation.projectId || clip.generation.projectId === currentProject.id)).length} onSave={(patch) => {
           setProjectList((current) => current.map((item) => item.id === currentProject.id ? { ...item, ...patch, updatedAt: "Just now", detail: "Updated just now" } : item));
           addLog("Project metadata updated", `Saved project details for “${currentProject.name}”`, "edit");
           showToast("Project details saved");
@@ -714,7 +734,7 @@ export default function StudioApp() {
           onManageServices={() => setView("ai-services")} onGenerate={generateClip} onUpdateClip={updateGeneratedClip} onCancelClip={cancelGeneratedClip}
           onOpenInEditor={(clip) => { setSelectedClip(clip.id); setView("editor"); }} showToast={showToast} />}
         {view === "storage" && <StorageView items={storageItems} setItems={setStorageItems} showToast={showToast} />}
-        {view === "dashboard" && <DashboardView projects={projectList} setView={setView} openProject={(id) => router.push(`/workspace/${id}/metadata`)} onCreate={() => setModal("project")} showToast={showToast} />}
+        {view === "dashboard" && <DashboardView projects={projectList} logs={logs} setView={setView} openProject={(id) => router.push(`/workspace/${id}/metadata`)} onCreate={() => setModal("project")} showToast={showToast} />}
       </section>
 
       {modal && <Modal type={modal} sounds={sounds} projects={projectList} onClose={() => setModal(null)} onImport={(sound) => {
@@ -1379,7 +1399,7 @@ function ProjectTabs({ active, onSelect }: { active: string; onSelect: (tab: str
   return <div className="project-detail-tabs">{tabs.map((tab) => <button key={tab.id} className={active === tab.id ? "active" : ""} onClick={() => onSelect(tab.id)}>{tab.icon}<span>{tab.label}</span></button>)}</div>;
 }
 
-function MetadataPage({ project, onSave }: { project: Project; onSave: (patch: Partial<Project>) => void }) {
+function MetadataPage({ project, generatedClipsCount, onSave }: { project: Project; generatedClipsCount: number; onSave: (patch: Partial<Project>) => void }) {
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description);
   const [mood, setMood] = useState(project.mood);
@@ -1397,7 +1417,7 @@ function MetadataPage({ project, onSave }: { project: Project; onSave: (patch: P
       <label className="metadata-field">DESCRIPTION<textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What are you making? Capture the feeling, direction, or idea." rows={4} /></label>
       <div className="metadata-two-col"><label className="metadata-field">MOOD / GENRE<select value={mood} onChange={(event) => setMood(event.target.value)}>{["Dream pop", "Lo-fi", "Indie folk", "Ambient", "Cinematic", "Electronic", "Other"].map((item) => <option key={item}>{item}</option>)}</select></label><label className="metadata-field">PROJECT STATUS<select value={status} onChange={(event) => setStatus(event.target.value as Project["status"])}>{["Draft", "In progress", "Complete"].map((item) => <option key={item}>{item}</option>)}</select></label></div>
       <div className="metadata-two-col"><label className="metadata-field">TEMPO<div className="metadata-input-suffix"><input type="number" min="40" max="240" value={bpm} onChange={(event) => setBpm(Number(event.target.value))} /><span>BPM</span></div></label><label className="metadata-field">MUSICAL KEY<select value={musicalKey} onChange={(event) => setMusicalKey(event.target.value)}>{["C major", "C minor", "D major", "D minor", "E major", "E minor", "F major", "G major", "A minor", "Other"].map((item) => <option key={item}>{item}</option>)}</select></label></div>
-    </section><aside className="metadata-sidebar"><div className="metadata-card project-details-card"><h3>Project details</h3><MetadataDetail label="Created" value={project.createdAt} /><MetadataDetail label="Last updated" value={project.updatedAt} /><MetadataDetail label="Owner" value={owner} /><MetadataDetail label="Project ID" value={project.id} /></div><div className="metadata-card"><h3>In this project</h3><div className="project-inventory"><span><AudioLines size={14} /> Arrangement tracks</span><strong>{project.tracks}</strong></div><div className="project-inventory"><span><Disc3 size={14} /> Generated sound clips</span><strong>8</strong></div><div className="project-inventory"><span><Clock3 size={14} /> Session tempo</span><strong>{bpm} BPM</strong></div></div></aside></div>
+    </section><aside className="metadata-sidebar"><div className="metadata-card project-details-card"><h3>Project details</h3><MetadataDetail label="Created" value={project.createdAt} /><MetadataDetail label="Last updated" value={project.updatedAt} /><MetadataDetail label="Owner" value={owner} /><MetadataDetail label="Project ID" value={project.id} /></div><div className="metadata-card"><h3>In this project</h3><div className="project-inventory"><span><AudioLines size={14} /> Arrangement tracks</span><strong>{project.tracks}</strong></div><div className="project-inventory"><span><Disc3 size={14} /> Generated sound clips</span><strong>{generatedClipsCount}</strong></div><div className="project-inventory"><span><Clock3 size={14} /> Session tempo</span><strong>{bpm} BPM</strong></div></div></aside></div>
   </div>;
 }
 
@@ -1532,12 +1552,25 @@ function createDemoWav() {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-function DashboardView({ projects, setView, openProject, onCreate, showToast }: { projects: Project[]; setView: (view: View) => void; openProject: (id: string) => void; onCreate: () => void; showToast: (message: string) => void }) {
+function DashboardView({ projects, logs, setView, openProject, onCreate, showToast }: { projects: Project[]; logs: ProjectLog[]; setView: (view: View) => void; openProject: (id: string) => void; onCreate: () => void; showToast: (message: string) => void }) {
+  const recentLogs = logs.slice(0, 3);
+  const activityMeta = (type: ProjectLog["type"]): { icon: React.ReactNode; color: string } => {
+    if (type === "generate") return { icon: <Sparkles size={15} />, color: "lilac" };
+    if (type === "import") return { icon: <Upload size={15} />, color: "peach" };
+    if (type === "export") return { icon: <Download size={15} />, color: "lilac" };
+    if (type === "create") return { icon: <Plus size={15} />, color: "mint" };
+    return { icon: <Music2 size={15} />, color: "mint" };
+  };
   return <div className="page-content dashboard-page"><div className="dashboard-welcome"><div><div className="eyebrow"><span className="live-dot" /> WEDNESDAY, NOVEMBER 11</div><h1>Good afternoon, Duc Anh <span>✳</span></h1><p>Ready to make something you haven’t heard before?</p></div><button className="button button-primary" onClick={onCreate}><Plus size={16} /> New project</button></div>
     <div className="dashboard-hero"><div className="hero-copy"><span className="hero-kicker"><Sparkles size={13} /> A SPACE FOR YOUR NEXT IDEA</span><h2>Make room for<br />a little <em>magic.</em></h2><p>Start with a melody, a feeling, or a happy accident. Your next song is waiting.</p><div><button className="button button-primary" onClick={() => setView("workspace")}>Open your workspace <ChevronRight size={15} /></button><button className="hero-text-link" onClick={() => setView("generate")}><Sparkles size={14} /> Make a sound with AI</button></div></div><div className="hero-art"><div className="hero-orbit orbit-one" /><div className="hero-orbit orbit-two" /><div className="hero-disc"><span /><i /><b /></div><div className="hero-note note-one">♪</div><div className="hero-note note-two">♫</div><div className="hero-wave">{waveform.slice(0, 25).map((v, i) => <i key={i} style={{ height: `${v}%` }} />)}</div><div className="hero-art-label">MIDNIGHT IN KYOTO <span>01:24</span></div></div></div>
     <div className="dashboard-section-heading"><div><h2>Your projects</h2><p>Pick up where inspiration left off.</p></div><button onClick={() => setView("workspace")}>View all projects <ChevronRight size={14} /></button></div>
     <div className="project-grid">{projects.map((project) => <button key={project.id} className="project-card" onClick={() => openProject(project.id)}><div className={`project-art ${project.color}`}><span className="project-art-icon">{project.icon}</span><span className="project-art-tag">{project.mood}</span><span className="project-art-count"><Music2 size={12} /> {project.tracks} tracks</span><span className="project-art-orb" /></div><div className="project-card-info"><span><strong>{project.name}</strong><small>{project.detail}</small></span><MoreHorizontal size={18} /></div></button>)}</div>
-    <div className="dashboard-bottom-grid"><div className="activity-card"><div className="dashboard-section-heading compact"><div><h2>Recent activity</h2><p>The little things you’ve been making.</p></div><button onClick={() => showToast("Showing activity")}>See all</button></div><ActivityRow icon={<Sparkles size={15} />} color="lilac" title="Created a new sound" detail="Warm piano sketch · Midnight in Kyoto" time="12 min ago" /><ActivityRow icon={<Music2 size={15} />} color="mint" title="Added a new track" detail="Soft keys · Midnight in Kyoto" time="Yesterday" /><ActivityRow icon={<Upload size={15} />} color="peach" title="Imported a reference" detail="voice-memo-04.wav · Soft focus" time="2 days ago" /></div><div className="tip-card"><div className="tip-top"><span>✳ A SMALL STUDIO TIP</span><MoreHorizontal size={16} /></div><h3>Try layering a texture<br />under your melody.</h3><p>A soft pad or field recording can make a simple idea feel like a whole world.</p><button onClick={() => setView("generate")}>Make a new sound <ChevronRight size={14} /></button><div className="tip-decoration">♫</div></div></div>
+    <div className="dashboard-bottom-grid"><div className="activity-card"><div className="dashboard-section-heading compact"><div><h2>Recent activity</h2><p>The little things you’ve been making.</p></div><button onClick={() => showToast("Showing activity")}>See all</button></div>{recentLogs.length > 0 ? recentLogs.map((log) => {
+      const meta = activityMeta(log.type);
+      const relatedProjectName = projects.find((project) => project.id === log.projectId)?.name;
+      const detail = relatedProjectName && !log.detail.includes(relatedProjectName) ? `${log.detail} · ${relatedProjectName}` : log.detail;
+      return <ActivityRow key={log.id} icon={meta.icon} color={meta.color} title={log.action} detail={detail} time={log.createdAt} />;
+    }) : <><ActivityRow icon={<Sparkles size={15} />} color="lilac" title="Created a new sound" detail="Warm piano sketch · Midnight in Kyoto" time="12 min ago" /><ActivityRow icon={<Music2 size={15} />} color="mint" title="Added a new track" detail="Soft keys · Midnight in Kyoto" time="Yesterday" /><ActivityRow icon={<Upload size={15} />} color="peach" title="Imported a reference" detail="voice-memo-04.wav · Soft focus" time="2 days ago" /></>}</div><div className="tip-card"><div className="tip-top"><span>✳ A SMALL STUDIO TIP</span><MoreHorizontal size={16} /></div><h3>Try layering a texture<br />under your melody.</h3><p>A soft pad or field recording can make a simple idea feel like a whole world.</p><button onClick={() => setView("generate")}>Make a new sound <ChevronRight size={14} /></button><div className="tip-decoration">♫</div></div></div>
   </div>;
 }
 

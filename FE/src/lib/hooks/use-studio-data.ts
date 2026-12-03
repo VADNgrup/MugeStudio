@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { studioApi } from "../api/client";
 import { initialClips, initialProjects, initialTracks, initialStorageItems, initialLogs, storedSounds } from "../data/seed";
 import type { Dispatch, SetStateAction } from "react";
 import type { Clip, Project, ProjectLog, StorageItem, StoredSound, Track } from "../types";
@@ -25,6 +26,19 @@ export function useStudioData(projectId: string) {
     setProjects((current) => current.filter((project) => !["soft-focus", "a-little-closer"].includes(project.id)));
     setDemoProjectCleanup(true);
   }, [projectsHydrated, projectCleanupHydrated, demoProjectCleanup, setProjects, setDemoProjectCleanup]);
+  useEffect(() => {
+    if (!projectsHydrated) return;
+    let cancelled = false;
+    studioApi.getProjects()
+      .then((remoteProjects) => {
+        if (cancelled || !Array.isArray(remoteProjects) || !remoteProjects.length) return;
+        setProjects(remoteProjects);
+      })
+      .catch(() => {
+        // Backend offline: keep localStorage / initialProjects
+      });
+    return () => { cancelled = true; };
+  }, [projectsHydrated, setProjects]);
   useEffect(() => {
     if (!soundsHydrated || !soundsCleanupHydrated || demoSoundsCleanup) return;
     setSounds((current) => current.filter((sound) => !["Rain on the window", "Vocal idea 04", "Soft keys · take 2"].includes(sound.name)));
