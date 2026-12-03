@@ -216,8 +216,8 @@ export default function StudioApp() {
   const [modal, setModal] = useState<"import" | "project" | null>(null);
   const [toast, setToast] = useState("");
   const mountedRef = useRef(true);
-  const pollControllersRef = useRef<Set<AbortController>>(new Set());
-  const fallbackTimersRef = useRef<Set<number>>(new Set());
+  const pollControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const fallbackTimersRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -309,6 +309,10 @@ export default function StudioApp() {
   }
 
   async function generateClip(settings: GenerationSettings) {
+    if (generateMode !== "prompt") {
+      showToast("Only text prompt generation is currently supported / 現在テキストプロンプト生成のみ対応しています");
+      return;
+    }
     if (!activeService) {
       showToast("Add and enable an AI service before generating sound");
       return;
@@ -346,7 +350,8 @@ export default function StudioApp() {
     addLog("Generation started", `Started “${clip.name}” with ${activeService.name}`, "generate");
 
     const controller = new AbortController();
-    pollControllersRef.current.add(controller);
+    pollControllersRef.current.set(id, controller);
+    let handedOffToFallback = false;
 
     try {
       const started = await studioApi.startGeneration(currentProject.id, {
@@ -412,10 +417,8 @@ export default function StudioApp() {
         } : item));
         showToast(record?.error?.message || `Generation ${finalStatus}`);
       }
-      setActiveGenerations((count) => Math.max(0, count - 1));
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
-        if (mountedRef.current) setActiveGenerations((count) => Math.max(0, count - 1));
         return;
       }
       if (err instanceof ApiClientError) {
@@ -423,17 +426,19 @@ export default function StudioApp() {
           ...item,
           generation: { ...item.generation!, status: "failed" },
         } : item));
-        setActiveGenerations((count) => Math.max(0, count - 1));
         showToast(err.message);
         return;
       }
       // Backend unreachable (network error): fall back to local demo simulation
+      handedOffToFallback = true;
       setClips((current) => current.map((item) => item.id === id ? {
         ...item,
         generation: { ...item.generation!, status: "running" },
       } : item));
       const timerId = window.setTimeout(() => {
-        fallbackTimersRef.current.delete(timerId);
+        if (fallbackTimersRef.current.get(id) === timerId) {
+          fallbackTimersRef.current.delete(id);
+        }
         if (!mountedRef.current) return;
         const completed: Clip = { ...clip, generation: { ...clip.generation!, status: "succeeded" } };
         setClips((current) => current.map((item) => item.id === id ? completed : item));
@@ -443,9 +448,14 @@ export default function StudioApp() {
         setActiveGenerations((count) => Math.max(0, count - 1));
         showToast("Backend offline — saved local demo clip");
       }, 1500);
-      fallbackTimersRef.current.add(timerId);
+      fallbackTimersRef.current.set(id, timerId);
     } finally {
-      pollControllersRef.current.delete(controller);
+      if (pollControllersRef.current.get(id) === controller) {
+        pollControllersRef.current.delete(id);
+      }
+      if (!handedOffToFallback && mountedRef.current) {
+        setActiveGenerations((count) => Math.max(0, count - 1));
+      }
     }
   }
 
@@ -464,6 +474,54 @@ export default function StudioApp() {
       }).catch(() => {
         // ignore if backend is offline
       });
+    }
+  }
+
+  async function cancelGeneratedClip(clipId: string) {
+    const existing = clips.find((item) => item.id === clipId);
+    if (!existing?.generation) return;
+    if (existing.generation.status !== "queued" && existing.generation.status !== "running") return;
+
+    const controller = pollControllersRef.current.get(clipId);
+    if (controller) {
+      controller.abort();
+      pollControllersRef.current.delete(clipId);
+    }
+
+    const fallbackTimer = fallbackTimersRef.current.get(clipId);
+    if (fallbackTimer !== undefined) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimersRef.current.delete(clipId);
+      setActiveGenerations((count) => Math.max(0, count - 1));
+    }
+
+    const markCanceled = () => {
+      setClips((current) => current.map((item) => item.id === clipId && item.generation ? {
+        ...item,
+        generation: { ...item.generation, status: "canceled" },
+      } : item));
+      addLog("Generation canceled", `Canceled “${existing.name}”`, "generate");
+      showToast("Generation canceled / 生成をキャンセルしました");
+    };
+
+    const generationId = existing.generation.generationId;
+    if (!generationId) {
+      markCanceled();
+      return;
+    }
+
+    try {
+      await studioApi.cancelGeneration(generationId);
+      if (!mountedRef.current) return;
+      markCanceled();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend offline: mark canceled locally
+      markCanceled();
     }
   }
 
@@ -525,7 +583,7 @@ export default function StudioApp() {
           addClip={(clip) => setClips((current) => [...current, clip])} />}
         {view === "generate" && <GenerateView projectId={currentProject.id} mode={generateMode} setMode={setGenerateMode} prompt={prompt} setPrompt={setPrompt}
           services={aiServices} selectedServiceId={activeService?.id ?? ""} onSelectService={setSelectedServiceId} clips={clips} generating={generating}
-          onManageServices={() => setView("ai-services")} onGenerate={generateClip} onUpdateClip={updateGeneratedClip}
+          onManageServices={() => setView("ai-services")} onGenerate={generateClip} onUpdateClip={updateGeneratedClip} onCancelClip={cancelGeneratedClip}
           onOpenInEditor={(clip) => { setSelectedClip(clip.id); setView("editor"); }} showToast={showToast} />}
         {view === "storage" && <StorageView items={storageItems} setItems={setStorageItems} showToast={showToast} />}
         {view === "dashboard" && <DashboardView projects={projectList} setView={setView} openProject={(id) => router.push(`/workspace/${id}/metadata`)} onCreate={() => setModal("project")} showToast={showToast} />}
@@ -890,10 +948,10 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
   </div>;
 }
 
-function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating, services, selectedServiceId, onSelectService, clips, onManageServices, onGenerate, onUpdateClip, onOpenInEditor, showToast }: {
+function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating, services, selectedServiceId, onSelectService, clips, onManageServices, onGenerate, onUpdateClip, onCancelClip, onOpenInEditor, showToast }: {
   projectId: string; mode: GenerateMode; setMode: (mode: GenerateMode) => void; prompt: string; setPrompt: React.Dispatch<React.SetStateAction<string>>; generating: boolean;
   services: AIService[]; selectedServiceId: string; onSelectService: (id: string) => void; clips: Clip[]; onManageServices: () => void;
-  onGenerate: (settings: GenerationSettings) => void; onUpdateClip: (id: string, patch: Partial<Clip>) => void;
+  onGenerate: (settings: GenerationSettings) => void; onUpdateClip: (id: string, patch: Partial<Clip>) => void; onCancelClip: (clipId: string) => void;
   onOpenInEditor: (clip: Clip) => void; showToast: (message: string) => void;
 }) {
   const [instrument, setInstrument] = useState("Drum");
@@ -908,6 +966,7 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
   const [editSettings, setEditSettings] = useState<GenerationSettings | null>(null);
   const enabledServices = services.filter((service) => service.enabled);
   const selectedService = enabledServices.find((service) => service.id === selectedServiceId);
+  const isUnsupportedMode = mode === "reference" || mode === "hum";
   const generatedClips = clips.filter((clip) => clip.generation && (!clip.generation.projectId || clip.generation.projectId === projectId)).sort((a, b) => (b.generation?.createdAt ?? "").localeCompare(a.generation?.createdAt ?? ""));
   const selectedGeneratedClip = generatedClips.find((clip) => clip.id === editingClipId);
   const settings: GenerationSettings = { prompt, instrument, mood, bpm, key: musicalKey, durationSeconds, effects, negativePrompt };
@@ -960,12 +1019,12 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
     <div className="generation-layout">
       <section className="generation-main">
         <div className="generation-service-picker"><span className={`service-picker-icon ${selectedService?.deployment ?? "local"}`}>{selectedService?.deployment === "cloud" ? <Cloud size={16} /> : <Server size={16} />}</span><div className="service-picker-copy"><strong>Generation service / 生成サービス</strong><small>{selectedService ? `${selectedService.name} · ${selectedService.connection === "online" ? "Online / 接続済み" : selectedService.connection === "offline" ? "Unreachable / 接続不可" : "Not checked / 未確認"}` : "No enabled service / 有効なサービスなし"}</small></div><select aria-label="AI service for generation" value={selectedService?.id ?? ""} onChange={(event) => onSelectService(event.target.value)}><option value="" disabled>Select a service / サービス選択</option>{enabledServices.map((service) => <option key={service.id} value={service.id}>{service.name} ({service.deployment})</option>)}</select><button className="text-button" onClick={onManageServices}>Manage / 管理</button></div>
-        <div className="generation-composer-heading" id="generation-composer"><div><span className="step-number">✦</span><div><h2>Create a new clip / 新規クリップ</h2><p>Set a prompt and sound settings, then generate a demo clip. / プロンプトと音を設定してデモを生成します。</p></div></div><button className="button button-quiet" onClick={() => document.getElementById("sound-prompt")?.scrollIntoView({ behavior: "smooth", block: "center" })}><Sparkles size={14} /> New generation / 生成設定</button></div>
+        <div className="generation-composer-heading" id="generation-composer"><div><span className="step-number">✦</span><div><h2>Create a new clip / 新規クリップ</h2><p>Set a prompt and sound settings, then generate an audio clip. / プロンプトと音を設定して音声クリップを生成します。</p></div></div><button className="button button-quiet" onClick={() => document.getElementById("sound-prompt")?.scrollIntoView({ behavior: "smooth", block: "center" })}><Sparkles size={14} /> New generation / 生成設定</button></div>
         <div className="generation-card"><div className="generation-card-top"><div><span className="step-number">01</span><div><h2>Starting point / 入力</h2><p>Start from a text prompt, reference audio, or a melody. / テキスト、参照音声、メロディから始めます。</p></div></div><span className="beta-tag">AI STUDIO</span></div>
-          <div className="mode-tabs"><button className={mode === "prompt" ? "active" : ""} onClick={() => setMode("prompt")}><span className="mode-icon prompt-icon"><Sparkles size={16} /></span><span><strong>Text prompt / テキスト</strong><small>Describe your sound / 音を説明</small></span></button><button className={mode === "reference" ? "active" : ""} onClick={() => setMode("reference")}><span className="mode-icon record-icon"><Radio size={16} /></span><span><strong>Audio reference / 参照音声</strong><small>Use a sample / サンプルを使用</small></span></button><button className={mode === "hum" ? "active" : ""} onClick={() => setMode("hum")}><span className="mode-icon hum-icon"><Mic2 size={16} /></span><span><strong>Hum a melody / ハミング</strong><small>Capture a melody / メロディを録音</small></span></button></div>
+          <div className="mode-tabs"><button className={mode === "prompt" ? "active" : ""} onClick={() => setMode("prompt")}><span className="mode-icon prompt-icon"><Sparkles size={16} /></span><span><strong>Text prompt / テキスト</strong><small>Describe your sound / 音を説明</small></span></button><button className={mode === "reference" ? "active" : ""} onClick={() => setMode("reference")}><span className="mode-icon record-icon"><Radio size={16} /></span><span><strong>Audio reference / 参照音声</strong><small>Coming soon / 未対応</small></span></button><button className={mode === "hum" ? "active" : ""} onClick={() => setMode("hum")}><span className="mode-icon hum-icon"><Mic2 size={16} /></span><span><strong>Hum a melody / ハミング</strong><small>Coming soon / 未対応</small></span></button></div>
           {mode === "prompt" && <div className="prompt-area"><label htmlFor="sound-prompt">SOUND PROMPT / 生成したい音</label><textarea id="sound-prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="A warm piano motif over a restrained lo-fi drum groove / 温かいピアノと控えめなローファイドラム" maxLength={500} /><div className="prompt-foot"><span>Describe genre, rhythm, instruments, or texture. / ジャンル、リズム、楽器、質感を入力。</span><span>{prompt.length}/500</span></div><div className="prompt-suggestions"><span>TRY / 例</span>{["lo-fi", "cinematic", "acoustic"].map((item) => <button key={item} onClick={() => setPrompt((current) => `${current}${current ? ", " : ""}${item}`)}>{item}</button>)}</div></div>}
-          {mode === "reference" && <div className="upload-drop" onClick={() => showToast("Reference audio upload requires backend support / 参照音声にはバックエンドが必要です")}><span className="upload-circle"><Upload size={19} /></span><strong>Reference audio / 参照音声</strong><span><u>Choose an audio file / 音声を選択</u></span><small>WAV, MP3 or M4A</small></div>}
-          {mode === "hum" && <div className="hum-recorder"><button className="record-button" onClick={() => showToast("Microphone recording requires backend support / 録音にはバックエンドが必要です")}><Mic2 size={21} /></button><strong>Record a melody / メロディを録音</strong><p>Microphone capture will be available after backend integration. / バックエンド接続後に利用できます。</p></div>}
+          {mode === "reference" && <div className="upload-drop" onClick={() => showToast("Audio reference mode is not yet supported / 参照音声モードは現在未対応です")}><span className="upload-circle"><Upload size={19} /></span><strong>Reference audio / 参照音声 (Coming soon / 未対応)</strong><span><u>Not yet supported / 現在未対応のモードです</u></span><small>Switch to Text prompt mode to generate clips. / クリップ生成はテキストプロンプトをご利用ください。</small></div>}
+          {mode === "hum" && <div className="hum-recorder"><button className="record-button" onClick={() => showToast("Hum a melody mode is not yet supported / ハミングモードは現在未対応です")}><Mic2 size={21} /></button><strong>Record a melody / メロディを録音 (Coming soon / 未対応)</strong><p>Hum-to-melody generation is not yet supported. Switch to Text prompt mode to generate clips. / ハミング生成は現在未対応です。テキストプロンプトをご利用ください。</p></div>}
         </div>
         <div className="generation-card settings-card"><div className="generation-card-top"><div><span className="step-number">02</span><div><h2>Shape the sound / サウンド設定</h2><p>Choose an instrument, tempo, duration, and effects. / 楽器、テンポ、長さ、エフェクトを設定します。</p></div></div><button className="text-button" onClick={() => { setInstrument("Drum"); setMood("Lo-fi"); setBpm(96); setMusicalKey("C minor"); setDurationSeconds(8); setEffects(["Reverb"]); setNegativePrompt(""); }}>Reset / リセット</button></div>
           {renderSettingsFields(settings, (patch) => {
@@ -978,13 +1037,13 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
             if (patch.negativePrompt !== undefined) setNegativePrompt(patch.negativePrompt);
           }, "generate")}
         </div>
-        <div className="generate-cta"><div><span className="credits-icon"><Sparkles size={15} /></span><span><strong>Prototype generation / デモ生成</strong><small>{selectedService ? `Using ${selectedService.name}. A playable demo sample is used; AI generation is not connected. / 再生可能なデモ音源を使用します。` : "Choose an enabled service / 有効なサービスを選択してください"}{generating ? " · Jobs running / 生成中" : ""}</small></span></div><button className="button button-primary" onClick={() => onGenerate(settings)} disabled={!selectedService}><Sparkles size={16} /> Generate clip / 生成</button></div>
+        <div className="generate-cta"><div><span className="credits-icon"><Sparkles size={15} /></span><span><strong>{isUnsupportedMode ? "Mode not yet supported / 未対応モード" : "AI clip generation / AI クリップ生成"}</strong><small>{isUnsupportedMode ? "Audio reference and hum modes are not yet supported. Switch to Text prompt to generate. / 参照音声・ハミングモードは現在未対応です。テキストプロンプトに切り替えてください。" : selectedService ? `Using ${selectedService.name}. / ${selectedService.name} を使用して生成します。` : "Choose an enabled service / 有効なサービスを選択してください"}{generating ? " · Jobs running / 生成中" : ""}</small></span></div><button className="button button-primary" onClick={() => onGenerate(settings)} disabled={!selectedService || isUnsupportedMode} title={isUnsupportedMode ? "Only Text prompt mode is currently supported / 現在テキストプロンプトのみ対応" : undefined}><Sparkles size={16} /> {isUnsupportedMode ? "Unsupported mode / 未対応" : "Generate clip / 生成"}</button></div>
       </section>
       <div className="generated-clips-workbench"><section className="generated-clips-panel"><div className="generated-clips-heading"><div><span className="clips-heading-icon"><FileAudio size={15} /></span><div><strong>Project clips / 生成クリップ</strong><small>Saved with prompt and settings / 設定を保存</small></div></div><div className="generated-clips-heading-actions"><span className="clips-count">{generatedClips.length}</span><button className="new-generated-clip" onClick={() => document.getElementById("generation-composer")?.scrollIntoView({ behavior: "smooth", block: "start" })}><Plus size={13} /> New clip / 新規</button></div></div>
         <div className="generated-clips-list">{generatedClips.length ? generatedClips.map((clip) => <article className={`generated-clip-row ${editingClipId === clip.id ? "selected" : ""}`} key={clip.id}>
           <div className={`generated-clip-status ${clip.generation?.status ?? "queued"}`}><i />{statuses[clip.generation!.status]}</div>
           <button className={`generated-clip-select ${editingClipId === clip.id ? "active" : ""}`} onClick={() => openEditor(clip)}><strong className="generated-clip-name">{clip.name}</strong><code title={clip.id}>ID: {clip.id}</code><code>{clip.generation?.fileName}</code></button>
-          <div className="generated-clip-actions">{clip.generation?.status === "succeeded" && <AudioPreviewButton className="generated-clip-play" src={clip.generation.audioUrl ?? demoAudioForInstrument(clip.generation.settings.instrument)} name={clip.name} />}<button onClick={() => copySettings(clip)} title="Copy settings / 設定をコピー"><Copy size={13} /> Copy settings / コピー</button><button onClick={() => openEditor(clip)} disabled={clip.generation?.status === "running" || clip.generation?.status === "queued"} title={clip.generation?.status === "running" ? "Available when generation finishes / 生成完了後に編集できます" : "Edit metadata / メタデータ編集"}><Pencil size={13} /> Edit / 編集</button>{clip.generation?.status === "succeeded" && <button onClick={() => onOpenInEditor(clip)} title="Open in arrangement / アレンジで開く"><AudioLines size={13} /> Open / 開く</button>}</div>
+          <div className="generated-clip-actions">{clip.generation?.status === "succeeded" && <AudioPreviewButton className="generated-clip-play" src={clip.generation.audioUrl ?? demoAudioForInstrument(clip.generation.settings.instrument)} name={clip.name} />}{(clip.generation?.status === "queued" || clip.generation?.status === "running") && <button onClick={() => onCancelClip(clip.id)} title="Cancel generation / 生成をキャンセル"><X size={13} /> Cancel / キャンセル</button>}<button onClick={() => copySettings(clip)} title="Copy settings / 設定をコピー"><Copy size={13} /> Copy settings / コピー</button><button onClick={() => openEditor(clip)} disabled={clip.generation?.status === "running" || clip.generation?.status === "queued"} title={clip.generation?.status === "running" || clip.generation?.status === "queued" ? "Available when generation finishes / 生成完了後に編集できます" : "Edit metadata / メタデータ編集"}><Pencil size={13} /> Edit / 編集</button>{clip.generation?.status === "succeeded" && <button onClick={() => onOpenInEditor(clip)} title="Open in arrangement / アレンジで開く"><AudioLines size={13} /> Open / 開く</button>}</div>
         </article>) : <div className="generated-clips-empty"><FileAudio size={20} /><strong>No generated clips yet / クリップはまだありません</strong><p>New and in-progress clips for this project appear here. / 生成したクリップがここに表示されます。</p></div>}</div>
         <div className="generated-clips-storage-note"><Folder size={13} /> Each clip saves a `.wav` and editable `.meta` file in project storage. / プロジェクト保存領域に保存</div>
       </section>
