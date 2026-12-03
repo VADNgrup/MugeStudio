@@ -53,10 +53,12 @@ import { ApiClientError, studioApi } from "../api/client";
 import type { BackendClipRecord, GenerationRecord } from "../api/client";
 import { resolveMediaUrl } from "../api/endpoints";
 import { initialAIServices, initialClips, initialProjects, initialTracks, storedSounds } from "../data/seed";
-import { useStudioData } from "../hooks/use-studio-data";
+import { canonicalAudioAssetKey, canonicalizeAudioUrl, useStudioData } from "../hooks/use-studio-data";
 import { usePersistentState } from "../hooks/use-persistent-state";
 import { downloadBlob as triggerDownload, formatStorageSize, getItemBytes, getStorageDescendantIds, hasSiblingName, makeFolderArchive } from "../storage/files";
 import type { AIService, Clip, GenerationSettings, Project, ProjectLog, SoundColor, StorageItem, StoredSound, Track } from "../types";
+
+export { canonicalAudioAssetKey, canonicalizeAudioUrl };
 
 type View = "editor" | "generate" | "storage" | "dashboard" | "workspace" | "metadata" | "logs" | "api-guide" | "ai-services";
 type GenerateMode = "prompt" | "reference" | "hum";
@@ -86,9 +88,16 @@ const demoAudioWaveforms: Record<string, number[]> = {
   "/demo-audio/deep-bass-loop.wav": [44, 35, 44, 43, 34, 44, 41, 33, 44, 40, 31, 44, 38, 30, 44, 36, 33, 44, 34, 44, 42, 33, 44, 40, 31, 44, 38, 30, 44, 37, 29, 44, 35, 44, 43, 33],
 };
 
+const demoAudioWaveformsByAssetKey: Record<string, number[]> = {
+  "demo:drum": demoAudioWaveforms["/demo-audio/warm-drum-loop.wav"],
+  "demo:piano": demoAudioWaveforms["/demo-audio/kyoto-piano-sketch.wav"],
+  "demo:bass": demoAudioWaveforms["/demo-audio/deep-bass-loop.wav"],
+};
+
 function waveformForClip(clip: Clip) {
   const audioUrl = clip.audioUrl ?? clip.generation?.audioUrl;
-  return audioUrl ? demoAudioWaveforms[audioUrl] ?? waveform : waveform;
+  if (!audioUrl) return waveform;
+  return demoAudioWaveforms[audioUrl] ?? demoAudioWaveformsByAssetKey[canonicalAudioAssetKey(audioUrl)] ?? waveform;
 }
 
 function formatClipDuration(seconds: number) {
@@ -182,23 +191,88 @@ function metadataFileContent(clip: Clip) {
 function upsertClipMetadataFile(items: StorageItem[], clip: Clip, projectId: string, projectName: string) {
   if (!clip.generation) return items;
   const { items: withFolder, folderId } = ensureProjectStorageFolder(items, projectId, projectName);
+  const metaId = `meta-${clip.id}`;
+  const name = clip.generation.metadataFileName;
+  const content = metadataFileContent(clip);
+  const existing = withFolder.find((item) => item.id === metaId);
+  if (
+    existing &&
+    existing.name === name &&
+    existing.parentId === folderId &&
+    existing.color === clip.color &&
+    existing.content === content
+  ) {
+    return withFolder;
+  }
   const metaItem: StorageItem = {
-    id: `meta-${clip.id}`, name: clip.generation.metadataFileName, type: "file", parentId: folderId,
-    format: "META", size: new TextEncoder().encode(decodeURIComponent(metadataFileContent(clip).split(",").slice(1).join(","))).length,
-    updatedAt: "Just now", color: clip.color, content: metadataFileContent(clip), projectId, nameLocked: true,
+    id: metaId,
+    name,
+    type: "file",
+    parentId: folderId,
+    format: "META",
+    size: new TextEncoder().encode(decodeURIComponent(content.split(",").slice(1).join(","))).length,
+    updatedAt: "Just now",
+    color: clip.color,
+    content,
+    projectId,
+    nameLocked: true,
   };
-  return withFolder.some((item) => item.id === metaItem.id) ? withFolder.map((item) => item.id === metaItem.id ? metaItem : item) : [...withFolder, metaItem];
+  return existing
+    ? withFolder.map((item) => (item.id === metaId ? metaItem : item))
+    : [...withFolder, metaItem];
 }
 
 function upsertGeneratedAudioFile(items: StorageItem[], clip: Clip, projectId: string, projectName: string) {
   if (!clip.generation || clip.generation.status !== "succeeded") return items;
   const { items: withFolder, folderId } = ensureProjectStorageFolder(items, projectId, projectName);
+  const genId = clip.generation.generationId;
+  const fileName = clip.generation.fileName;
+  const audioUrl = clip.generation.audioUrl ?? demoAudioForInstrument(clip.generation.settings.instrument);
+  const expectedKey = canonicalAudioAssetKey(audioUrl);
+  const audioItemId = `audio-${clip.id}`;
+
+  if (genId && withFolder.some((item) => item.id === `file_${genId}`)) {
+    return withFolder;
+  }
+  if (
+    Boolean(expectedKey) &&
+    withFolder.some(
+      (item) =>
+        item.type === "file" &&
+        item.parentId === folderId &&
+        item.name === fileName &&
+        canonicalAudioAssetKey(item.audioUrl) === expectedKey,
+    )
+  ) {
+    return withFolder;
+  }
+  const existingById = withFolder.find((item) => item.id === audioItemId);
+  if (
+    existingById &&
+    existingById.name === fileName &&
+    existingById.parentId === folderId &&
+    existingById.color === clip.color &&
+    canonicalAudioAssetKey(existingById.audioUrl) === expectedKey
+  ) {
+    return withFolder;
+  }
+
   const audioItem: StorageItem = {
-    id: `audio-${clip.id}`, name: clip.generation.fileName, type: "file", parentId: folderId, format: "WAV",
-    size: 352_844, updatedAt: "Just now", color: clip.color, audioUrl: clip.generation.audioUrl ?? demoAudioForInstrument(clip.generation.settings.instrument), projectId, nameLocked: true,
+    id: audioItemId,
+    name: fileName,
+    type: "file",
+    parentId: folderId,
+    format: "WAV",
+    size: 352_844,
+    updatedAt: "Just now",
+    color: clip.color,
+    audioUrl,
+    projectId,
+    nameLocked: true,
   };
-  const existing = withFolder.find((item) => item.id === audioItem.id) ?? withFolder.find((item) => item.type === "file" && item.parentId === folderId && item.name === audioItem.name);
-  return existing ? withFolder.map((item) => item.id === existing.id ? { ...audioItem, id: item.id } : item) : [...withFolder, audioItem];
+  return existingById
+    ? withFolder.map((item) => (item.id === audioItemId ? audioItem : item))
+    : [...withFolder, audioItem];
 }
 
 function findAvailableClipStart(desired: number, width: number, trackClips: Clip[], excludedId: string, snap: boolean) {
@@ -227,39 +301,96 @@ function normalizeGenerationSettings(record: GenerationRecord): GenerationSettin
   };
 }
 
+function areGenerationSettingsEqual(a: GenerationSettings, b: GenerationSettings): boolean {
+  return (
+    a.prompt === b.prompt &&
+    a.instrument === b.instrument &&
+    a.mood === b.mood &&
+    a.bpm === b.bpm &&
+    a.key === b.key &&
+    a.durationSeconds === b.durationSeconds &&
+    a.negativePrompt === b.negativePrompt &&
+    a.effects.length === b.effects.length &&
+    a.effects.every((effect, index) => effect === b.effects[index])
+  );
+}
+
 function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: GenerationRecord[], projectTracks: Track[]): Clip[] {
   if (!records.length) return currentClips;
 
   const recordByGenerationId = new Map(records.map((record) => [record.generationId, record]));
+  const explicitGenerationIds = new Set(
+    currentClips
+      .map((clip) => clip.generation?.generationId)
+      .filter((generationId): generationId is string => Boolean(generationId)),
+  );
   const matchedGenerationIds = new Set<string>();
+  let changed = false;
 
   const merged: Clip[] = currentClips.map((clip) => {
-    const generationId = clip.generation?.generationId;
-    if (!generationId) return clip;
-    const record = recordByGenerationId.get(generationId);
-    if (!record || !clip.generation) return clip;
+    if (!clip.generation) return clip;
+    const generationId = clip.generation.generationId;
+    const record = generationId
+      ? recordByGenerationId.get(generationId)
+      : clip.generation.isDemo
+        ? records.find(
+            (candidate) =>
+              !explicitGenerationIds.has(candidate.generationId) &&
+              !matchedGenerationIds.has(candidate.generationId) &&
+              candidate.isDemo &&
+              (candidate.clipName === clip.name || candidate.clipName?.trim() === clip.name.trim()),
+          )
+        : undefined;
+    if (!record) return clip;
 
-    matchedGenerationIds.add(generationId);
+    matchedGenerationIds.add(record.generationId);
     const settings = normalizeGenerationSettings(record);
     const durationSeconds = record.result?.durationSeconds ?? settings.durationSeconds;
+    const nextDuration = formatClipDuration(durationSeconds);
     const resolvedAudioUrl = resolveMediaUrl(record.result?.audioUrl);
+    const nextName = record.clipName?.trim() || clip.name;
+    const nextAudioUrl = resolvedAudioUrl ?? clip.audioUrl;
+    const nextServiceId = record.serviceId || clip.generation.serviceId;
+    const nextFileName = record.result?.fileName ?? clip.generation.fileName;
+    const nextMetadataFileName = clip.generation.metadataFileName || `${clip.id}.meta`;
+    const nextProjectId = record.projectId || clip.generation.projectId;
+    const nextGenAudioUrl = resolvedAudioUrl ?? clip.generation.audioUrl;
+    const nextCreatedAt = record.createdAt || clip.generation.createdAt;
+
+    const unchanged =
+      clip.name === nextName &&
+      clip.duration === nextDuration &&
+      clip.audioUrl === nextAudioUrl &&
+      clip.generation.generationId === record.generationId &&
+      clip.generation.status === record.status &&
+      clip.generation.serviceId === nextServiceId &&
+      clip.generation.fileName === nextFileName &&
+      clip.generation.metadataFileName === nextMetadataFileName &&
+      clip.generation.projectId === nextProjectId &&
+      clip.generation.audioUrl === nextGenAudioUrl &&
+      clip.generation.createdAt === nextCreatedAt &&
+      clip.generation.isDemo === record.isDemo &&
+      areGenerationSettingsEqual(clip.generation.settings, settings);
+
+    if (unchanged) return clip;
+    changed = true;
 
     return {
       ...clip,
-      name: record.clipName?.trim() || clip.name,
-      duration: formatClipDuration(durationSeconds),
-      audioUrl: resolvedAudioUrl ?? clip.audioUrl,
+      name: nextName,
+      duration: nextDuration,
+      audioUrl: nextAudioUrl,
       generation: {
         ...clip.generation,
         generationId: record.generationId,
         status: record.status,
-        serviceId: record.serviceId || clip.generation.serviceId,
+        serviceId: nextServiceId,
         settings,
-        fileName: record.result?.fileName ?? clip.generation.fileName,
-        metadataFileName: clip.generation.metadataFileName || `${clip.id}.meta`,
-        projectId: record.projectId || clip.generation.projectId,
-        audioUrl: resolvedAudioUrl ?? clip.generation.audioUrl,
-        createdAt: record.createdAt || clip.generation.createdAt,
+        fileName: nextFileName,
+        metadataFileName: nextMetadataFileName,
+        projectId: nextProjectId,
+        audioUrl: nextGenAudioUrl,
+        createdAt: nextCreatedAt,
         isDemo: record.isDemo,
       },
     };
@@ -316,9 +447,10 @@ function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: Generati
       },
     });
     existingIds.add(clipId);
+    changed = true;
   }
 
-  return merged;
+  return changed ? merged : currentClips;
 }
 
 function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -521,26 +653,28 @@ export default function StudioApp() {
       "file-melody": "/demo-audio/kyoto-piano-sketch.wav",
       "file-bass": "/demo-audio/deep-bass-loop.wav",
     };
-    const projectClips = clips.filter((clip) => clip.generation && (!clip.generation.projectId || clip.generation.projectId === currentProject.id));
-    const needsAudioMigration = storageItems.some((item) => demoFiles[item.id] && item.audioUrl !== demoFiles[item.id]);
-    const needsClipFiles = projectClips.some((clip) => {
-      const generation = clip.generation!;
-      const audioUrl = generation.audioUrl ?? demoAudioForInstrument(generation.settings.instrument);
-      return !storageItems.some((item) => item.id === `meta-${clip.id}`)
-        || (generation.status === "succeeded" && !storageItems.some((item) => item.name === generation.fileName && item.audioUrl === audioUrl));
-    });
-    if (!needsAudioMigration && !needsClipFiles) return;
+    const projectClips = clips.filter(
+      (clip) => clip.generation && (!clip.generation.projectId || clip.generation.projectId === currentProject.id),
+    );
     setStorageItems((current) => {
-      let next = current.map((item) => demoFiles[item.id] ? { ...item, format: "WAV", size: 352844, audioUrl: demoFiles[item.id] } : item);
+      let next = current;
+      for (let i = 0; i < next.length; i += 1) {
+        const item = next[i];
+        const fallbackUrl = demoFiles[item.id];
+        if (fallbackUrl && !item.audioUrl) {
+          if (next === current) next = [...current];
+          next[i] = { ...item, format: item.format ?? "WAV", size: item.size ?? 352844, audioUrl: fallbackUrl };
+        }
+      }
       for (const clip of projectClips) {
-        if (!next.some((item) => item.id === `meta-${clip.id}`)) next = upsertClipMetadataFile(next, clip, currentProject.id, currentProject.name);
-        if (clip.generation?.status === "succeeded" && !next.some((item) => item.name === clip.generation?.fileName && item.audioUrl === (clip.generation.audioUrl ?? demoAudioForInstrument(clip.generation.settings.instrument)))) {
+        next = upsertClipMetadataFile(next, clip, currentProject.id, currentProject.name);
+        if (clip.generation?.status === "succeeded") {
           next = upsertGeneratedAudioFile(next, clip, currentProject.id, currentProject.name);
         }
       }
       return next;
     });
-  }, [clips, currentProject.id, currentProject.name, storageItems, setStorageItems]);
+  }, [clips, currentProject.id, currentProject.name, setStorageItems]);
 
   async function addTrack() {
     const nextNumber = tracksRef.current.length + 1;
@@ -1194,7 +1328,23 @@ function NavButton({ icon, label, active, onClick }: { icon: React.ReactNode; la
 function AudioPreviewButton({ src, name, className = "" }: { src: string; name: string; className?: string }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
-  useEffect(() => () => { audioRef.current?.pause(); }, []);
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current = null;
+    }
+    setPlaying(false);
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current = null;
+      }
+    };
+  }, [src]);
   const togglePlayback = () => {
     let audio = audioRef.current;
     if (!audio) {
@@ -1828,10 +1978,13 @@ function MetadataPage({ project, generatedClipsCount, onSave }: { project: Proje
   const [bpm, setBpm] = useState(project.bpm);
   const [musicalKey, setMusicalKey] = useState(project.musicalKey);
   const [owner, setOwner] = useState(project.owner);
+  const projectRef = useRef(project);
+  projectRef.current = project;
   useEffect(() => {
-    setName(project.name); setDescription(project.description); setMood(project.mood);
-    setStatus(project.status); setBpm(project.bpm); setMusicalKey(project.musicalKey); setOwner(project.owner);
-  }, [project]);
+    const current = projectRef.current;
+    setName(current.name); setDescription(current.description); setMood(current.mood);
+    setStatus(current.status); setBpm(current.bpm); setMusicalKey(current.musicalKey); setOwner(current.owner);
+  }, [project.id]);
   return <div className="page-content metadata-page"><div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-icon"><Settings2 size={13} /></span> PROJECT SETTINGS</div><h1>Project metadata</h1><p>Keep the details that shape this project in one place.</p></div><button className="button button-primary" onClick={() => onSave({ name: name.trim() || project.name, description, mood, status, bpm, musicalKey, owner })}><Check size={15} /> Save changes</button></div>
     <div className="metadata-layout"><section className="metadata-card"><div className="metadata-card-heading"><span className="metadata-card-icon"><Music2 size={17} /></span><span><strong>About this project</strong><small>These details help keep your workspace organized.</small></span></div>
       <label className="metadata-field">PROJECT NAME<input value={name} onChange={(event) => setName(event.target.value)} placeholder="Give your project a name" /></label>
@@ -1851,6 +2004,15 @@ function LogsPage({ logs }: { logs: ProjectLog[] }) {
   return <div className="page-content logs-page"><div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-icon"><Clock3 size={13} /></span> PROJECT HISTORY</div><h1>Activity log</h1><p>A running history of what’s happened in this project.</p></div><span className="logs-count">{logs.length} events</span></div>
     <div className="logs-card"><div className="logs-card-heading"><span>ACTIVITY</span><span>USER</span><span>DATE</span></div>{logs.map((log) => <div className="log-row" key={log.id}><span className={`log-icon log-${log.type}`}>{icons[log.type]}</span><span className="log-copy"><strong>{log.action}</strong><small>{log.detail}</small></span><span className="log-user"><span className="profile-avatar tiny">D</span>{log.user}</span><span className="log-date">{log.createdAt}</span></div>)}</div>
   </div>;
+}
+
+function isClientOnlyStorageItem(item: StorageItem): boolean {
+  return (
+    item.format === "META" ||
+    item.id.startsWith("meta-") ||
+    item.id.startsWith("audio-") ||
+    item.id.startsWith("project-storage-")
+  );
 }
 
 function StorageView({ items, setItems, showToast }: { items: StorageItem[]; setItems: React.Dispatch<React.SetStateAction<StorageItem[]>>; showToast: (message: string) => void }) {
@@ -1903,32 +2065,37 @@ function StorageView({ items, setItems, showToast }: { items: StorageItem[]; set
       showToast("A folder or file with that name already exists here");
       return;
     }
-    try {
-      const updated = await studioApi.updateStorageItem(item.id, { name: trimmed });
-      setItems((current) => current.map((entry) => entry.id === updated.id ? updated : entry));
-      showToast("Item renamed");
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        showToast(err.message);
+    if (!isClientOnlyStorageItem(item)) {
+      try {
+        const updated = await studioApi.updateStorageItem(item.id, { name: trimmed });
+        setItems((current) => current.map((entry) => entry.id === updated.id ? updated : entry));
+        showToast("Item renamed");
         return;
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status !== 404) {
+          showToast(err.message);
+          return;
+        }
+        // Backend offline or 404: fall back to local rename
       }
-      // Backend offline: fall back to local rename
-      setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, name: trimmed, updatedAt: "Just now" } : entry));
-      showToast("Item renamed");
     }
+    setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, name: trimmed, updatedAt: "Just now" } : entry));
+    showToast("Item renamed");
   };
   const deleteItem = async (item: StorageItem) => {
     const nestedIds = getStorageDescendantIds(items, item.id);
     const count = nestedIds.size - 1;
     if (!window.confirm(`Delete “${item.name}”${count ? ` and its ${count} item${count === 1 ? "" : "s"}` : ""}? This cannot be undone.`)) return;
-    try {
-      await studioApi.deleteStorageItem(item.id);
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        showToast(err.message);
-        return;
+    if (!isClientOnlyStorageItem(item)) {
+      try {
+        await studioApi.deleteStorageItem(item.id);
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status !== 404) {
+          showToast(err.message);
+          return;
+        }
+        // Backend offline or 404: fall back to local delete
       }
-      // Backend offline: fall back to local delete
     }
     setItems((current) => current.filter((entry) => !nestedIds.has(entry.id)));
     setSelectedIds((current) => current.filter((id) => !nestedIds.has(id)));
@@ -1942,19 +2109,21 @@ function StorageView({ items, setItems, showToast }: { items: StorageItem[]; set
     const deletedIds = new Set<string>();
     for (const item of selectedItems) {
       if (deletedIds.has(item.id)) continue;
-      try {
-        await studioApi.deleteStorageItem(item.id);
-      } catch (err) {
-        if (err instanceof ApiClientError) {
-          showToast(err.message);
-          if (deletedIds.size > 0) {
-            setItems((current) => current.filter((entry) => !deletedIds.has(entry.id)));
-            setSelectedIds((current) => current.filter((id) => !deletedIds.has(id)));
-            if (folderId && deletedIds.has(folderId)) setFolderId(null);
+      if (!isClientOnlyStorageItem(item)) {
+        try {
+          await studioApi.deleteStorageItem(item.id);
+        } catch (err) {
+          if (err instanceof ApiClientError && err.status !== 404) {
+            showToast(err.message);
+            if (deletedIds.size > 0) {
+              setItems((current) => current.filter((entry) => !deletedIds.has(entry.id)));
+              setSelectedIds((current) => current.filter((id) => !deletedIds.has(id)));
+              if (folderId && deletedIds.has(folderId)) setFolderId(null);
+            }
+            return;
           }
-          return;
+          // Backend offline or 404: fall back to local delete
         }
-        // Backend offline: fall back to local delete
       }
       for (const descendantId of getStorageDescendantIds(items, item.id)) {
         deletedIds.add(descendantId);
@@ -1966,31 +2135,37 @@ function StorageView({ items, setItems, showToast }: { items: StorageItem[]; set
     showToast("Selected items deleted");
   };
   const downloadItem = async (item: StorageItem) => {
+    const hasLocalEntity = item.type === "folder" || Boolean(item.content?.startsWith("data:")) || Boolean(item.audioUrl);
     try {
-      try {
-        const response = await fetch(studioApi.getStorageDownloadUrl(item.id));
-        if (response.ok) {
-          const blob = await response.blob();
-          const filename = item.type === "folder" ? `${item.name}.zip` : item.name;
-          triggerDownload(blob, filename);
-          return;
-        }
-        let message = `Could not download ${item.name}`;
-        let errorCode: string | undefined;
+      if (!isClientOnlyStorageItem(item)) {
         try {
-          const err = (await response.json()) as { error?: string; errorCode?: string };
-          if (err.error) message = err.error;
-          if (err.errorCode) errorCode = err.errorCode;
-        } catch {
-          // ignore non-JSON error body
+          const response = await fetch(studioApi.getStorageDownloadUrl(item.id));
+          if (response.ok) {
+            const blob = await response.blob();
+            const filename = item.type === "folder" ? `${item.name}.zip` : item.name;
+            triggerDownload(blob, filename);
+            return;
+          }
+          let message = `Could not download ${item.name}`;
+          let errorCode: string | undefined;
+          try {
+            const err = (await response.json()) as { error?: string; errorCode?: string };
+            if (err.error) message = err.error;
+            if (err.errorCode) errorCode = err.errorCode;
+          } catch {
+            // ignore non-JSON error body
+          }
+          throw new ApiClientError(message, response.status, errorCode);
+        } catch (err) {
+          if (err instanceof ApiClientError) {
+            if (!(err.status === 404 && hasLocalEntity)) {
+              showToast(err.message);
+              return;
+            }
+            // BE returned 404 for an item with local entity: fall through to client-side download
+          }
+          // Backend offline: fall back to client-side download / ZIP generation
         }
-        throw new ApiClientError(message, response.status, errorCode);
-      } catch (err) {
-        if (err instanceof ApiClientError) {
-          showToast(err.message);
-          return;
-        }
-        // Backend offline: fall back to client-side download / ZIP generation
       }
       if (item.type === "folder") {
         const archive = await makeFolderArchive(item, items);

@@ -1,11 +1,83 @@
 "use client";
 
-import { useEffect } from "react";
-import { studioApi } from "../api/client";
+import { useCallback, useEffect } from "react";
+import { ApiClientError, studioApi } from "../api/client";
+import { API_BASE_URL } from "../api/endpoints";
 import { initialClips, initialProjects, initialTracks, initialStorageItems, initialLogs, storedSounds } from "../data/seed";
 import type { Dispatch, SetStateAction } from "react";
 import type { Clip, Project, ProjectLog, StorageItem, StoredSound, Track } from "../types";
 import { usePersistentState } from "./use-persistent-state";
+
+const EMPTY_CLIPS: Clip[] = [];
+
+const DEMO_ASSET_KEY_BY_CANONICAL_URL: Record<string, string> = {
+  "/api/storage/files/asset-demo-drum/content": "demo:drum",
+  "/demo-audio/warm-drum-loop.wav": "demo:drum",
+  "/api/storage/files/asset-demo-piano/content": "demo:piano",
+  "/demo-audio/kyoto-piano-sketch.wav": "demo:piano",
+  "/api/storage/files/asset-demo-bass/content": "demo:bass",
+  "/demo-audio/deep-bass-loop.wav": "demo:bass",
+};
+
+const OFFLINE_DEMO_AUDIO_BY_API_PATH: Record<string, string> = {
+  "/api/storage/files/asset-demo-drum/content": "/demo-audio/warm-drum-loop.wav",
+  "/api/storage/files/asset-demo-piano/content": "/demo-audio/kyoto-piano-sketch.wav",
+  "/api/storage/files/asset-demo-bass/content": "/demo-audio/deep-bass-loop.wav",
+};
+
+export function canonicalizeAudioUrl(url?: string | null): string {
+  if (!url) return "";
+  let normalized = url.trim();
+  if (!normalized) return "";
+  if (API_BASE_URL && normalized.startsWith(`${API_BASE_URL}/`)) {
+    normalized = normalized.slice(API_BASE_URL.length);
+  } else if (API_BASE_URL && normalized === API_BASE_URL) {
+    return "";
+  }
+  return normalized.replace(/^https?:\/\/[^/]+(?=\/api\/)/i, "");
+}
+
+export function canonicalAudioAssetKey(url?: string | null): string {
+  const canonical = canonicalizeAudioUrl(url);
+  if (!canonical) return "";
+  return DEMO_ASSET_KEY_BY_CANONICAL_URL[canonical] ?? canonical;
+}
+
+function mergeRemoteStorageItems(current: StorageItem[], remoteItems: StorageItem[]): StorageItem[] {
+  const remoteIds = new Set<string>();
+  const remoteFolderIdByProject = new Map<string, string>();
+  for (const item of remoteItems) {
+    remoteIds.add(item.id);
+    if (item.type === "folder" && item.projectId && !remoteFolderIdByProject.has(item.projectId)) {
+      remoteFolderIdByProject.set(item.projectId, item.id);
+    }
+  }
+  const currentFoldersById = new Map<string, StorageItem>();
+  for (const item of current) {
+    if (item.type === "folder") currentFoldersById.set(item.id, item);
+  }
+  const preservedFolders = new Map<string, StorageItem>();
+  const preservedMeta: StorageItem[] = [];
+  for (const item of current) {
+    const isClientMeta = item.format === "META" || item.id.startsWith("meta-");
+    if (!isClientMeta || remoteIds.has(item.id)) continue;
+    const effectiveProjectId = item.projectId ?? (item.parentId ? currentFoldersById.get(item.parentId)?.projectId : undefined);
+    const remoteFolderId = effectiveProjectId ? remoteFolderIdByProject.get(effectiveProjectId) : undefined;
+    if (remoteFolderId) {
+      preservedMeta.push(item.parentId === remoteFolderId ? item : { ...item, parentId: remoteFolderId });
+    } else if (item.parentId && remoteIds.has(item.parentId)) {
+      preservedMeta.push(item);
+    } else if (item.parentId && currentFoldersById.has(item.parentId)) {
+      const localFolder = currentFoldersById.get(item.parentId)!;
+      preservedFolders.set(localFolder.id, localFolder);
+      preservedMeta.push(item);
+    } else {
+      preservedMeta.push(item.parentId === null ? item : { ...item, parentId: null });
+    }
+  }
+  if (preservedFolders.size === 0 && preservedMeta.length === 0) return remoteItems;
+  return [...remoteItems, ...preservedFolders.values(), ...preservedMeta];
+}
 
 export function useStudioData(projectId: string) {
   const [projects, setProjects, projectsHydrated] = usePersistentState<Project[]>("muge.projects", initialProjects);
@@ -20,7 +92,7 @@ export function useStudioData(projectId: string) {
   const [demoEditorCleanup, setDemoEditorCleanup, editorCleanupHydrated] = usePersistentState<boolean>("muge.demoEditorCleanupV1", false);
   const [logs, setLogs] = usePersistentState<ProjectLog[]>("muge.logs", initialLogs);
   const tracks = tracksByProject[projectId] ?? initialTracks;
-  const clips = clipsByProject[projectId] ?? (projectId === initialProjects[0].id ? initialClips : []);
+  const clips = clipsByProject[projectId] ?? (projectId === initialProjects[0].id ? initialClips : EMPTY_CLIPS);
   useEffect(() => {
     if (!projectsHydrated || !projectCleanupHydrated || demoProjectCleanup) return;
     setProjects((current) => current.filter((project) => !["soft-focus", "a-little-closer"].includes(project.id)));
@@ -68,10 +140,24 @@ export function useStudioData(projectId: string) {
     studioApi.getStorageItems()
       .then((remoteItems) => {
         if (cancelled || !Array.isArray(remoteItems)) return;
-        setStorageItems(remoteItems);
+        setStorageItems((current) => mergeRemoteStorageItems(current, remoteItems));
       })
-      .catch(() => {
-        // Backend offline: keep localStorage / initialStorageItems
+      .catch((err) => {
+        if (cancelled || err instanceof ApiClientError) return;
+        // Backend offline: fall back BE demo asset URLs in localStorage to static /demo-audio/*.wav
+        setStorageItems((current) => {
+          let next = current;
+          for (let i = 0; i < next.length; i += 1) {
+            const item = next[i];
+            const canonical = canonicalizeAudioUrl(item.audioUrl);
+            const fallbackUrl = OFFLINE_DEMO_AUDIO_BY_API_PATH[canonical];
+            if (fallbackUrl && item.audioUrl !== fallbackUrl) {
+              if (next === current) next = [...current];
+              next[i] = { ...item, audioUrl: fallbackUrl };
+            }
+          }
+          return next;
+        });
       });
     return () => { cancelled = true; };
   }, [storageHydrated, setStorageItems]);
@@ -119,14 +205,27 @@ export function useStudioData(projectId: string) {
     });
     setDemoClipSeeds((current) => ({ ...current, [defaultProjectId]: true }));
   }, [clipsHydrated, demoSeedsHydrated, demoClipSeeds, projectId, setClipsByProject, setDemoClipSeeds]);
-  const setTracks: Dispatch<SetStateAction<Track[]>> = (next) => setTracksByProject((current) => ({
-    ...current,
-    [projectId]: typeof next === "function" ? next(current[projectId] ?? initialTracks) : next,
-  }));
-  const setClips: Dispatch<SetStateAction<Clip[]>> = (next) => setClipsByProject((current) => ({
-    ...current,
-    [projectId]: typeof next === "function" ? next(current[projectId] ?? (projectId === initialProjects[0].id ? initialClips : [])) : next,
-  }));
+  const setTracks: Dispatch<SetStateAction<Track[]>> = useCallback(
+    (next) =>
+      setTracksByProject((current) => {
+        const prev = current[projectId] ?? initialTracks;
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (resolved === prev) return current;
+        return { ...current, [projectId]: resolved };
+      }),
+    [projectId, setTracksByProject],
+  );
+  const setClips: Dispatch<SetStateAction<Clip[]>> = useCallback(
+    (next) =>
+      setClipsByProject((current) => {
+        const defaultClips = projectId === initialProjects[0].id ? initialClips : EMPTY_CLIPS;
+        const prev = current[projectId] ?? defaultClips;
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (resolved === prev) return current;
+        return { ...current, [projectId]: resolved };
+      }),
+    [projectId, setClipsByProject],
+  );
 
   return { projects, setProjects, tracks, setTracks, clips, setClips, sounds, setSounds, storageItems, setStorageItems, logs, setLogs };
 }
