@@ -63,6 +63,19 @@ export function useStudioData(projectId: string) {
     setDemoStorageCleanup(true);
   }, [storageHydrated, storageCleanupHydrated, demoStorageCleanup, setStorageItems, setDemoStorageCleanup]);
   useEffect(() => {
+    if (!storageHydrated) return;
+    let cancelled = false;
+    studioApi.getStorageItems()
+      .then((remoteItems) => {
+        if (cancelled || !Array.isArray(remoteItems)) return;
+        setStorageItems(remoteItems);
+      })
+      .catch(() => {
+        // Backend offline: keep localStorage / initialStorageItems
+      });
+    return () => { cancelled = true; };
+  }, [storageHydrated, setStorageItems]);
+  useEffect(() => {
     const defaultProjectId = initialProjects[0].id;
     if (!tracksHydrated || !clipsHydrated || !projectsHydrated || !editorCleanupHydrated || demoEditorCleanup || projectId !== defaultProjectId) return;
     const oldSampleClipIds = new Set(["c7", "c8"]);

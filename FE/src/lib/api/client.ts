@@ -70,10 +70,11 @@ export type GenerationRecord = {
 
 async function requestData<T>(endpoint: string, init?: RequestInit): Promise<T> {
   const url = resolveApiUrl(endpoint);
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
   const response = await fetch(url, {
     ...init,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.body && !isFormData ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
   });
@@ -136,6 +137,55 @@ export const studioApi = {
       method: "DELETE",
     }),
   getStorageItems: () => requestData<StorageItem[]>(apiEndpoints.storage),
+  createStorageFolder: (payload: {
+    name: string;
+    parentId?: string | null;
+    color?: StorageItem["color"];
+    projectId?: string | null;
+  }) =>
+    requestData<StorageItem>(`${apiEndpoints.storage}/folders`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  uploadStorageFile: (
+    file: File,
+    options?: {
+      parentId?: string | null;
+      color?: StorageItem["color"];
+      projectId?: string | null;
+    },
+  ) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    if (options?.parentId) formData.append("parentId", options.parentId);
+    if (options?.color) formData.append("color", options.color);
+    if (options?.projectId) formData.append("projectId", options.projectId);
+    return requestData<StorageItem>(`${apiEndpoints.storage}/files`, {
+      method: "POST",
+      body: formData,
+    });
+  },
+  updateStorageItem: (
+    itemId: string,
+    payload: {
+      name?: string;
+      parentId?: string | null;
+      color?: StorageItem["color"];
+    },
+  ) =>
+    requestData<StorageItem>(`${apiEndpoints.storage}/items/${encodeURIComponent(itemId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteStorageItem: (itemId: string) =>
+    requestData<{ id: string; deleted: boolean; deletedItemCount: number }>(
+      `${apiEndpoints.storage}/items/${encodeURIComponent(itemId)}`,
+      {
+        method: "DELETE",
+      },
+    ),
+  getStorageDownloadUrl: (itemId: string) =>
+    resolveApiUrl(`/api/storage/items/${encodeURIComponent(itemId)}/download`),
   getProjectLogs: (projectId: string) => requestData<ProjectLog[]>(apiEndpoints.projectLogs(projectId)),
 
   getAIServices: () => requestData<AIService[]>(apiEndpoints.aiServices),

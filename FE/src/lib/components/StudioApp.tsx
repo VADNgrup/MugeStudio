@@ -1538,38 +1538,131 @@ function StorageView({ items, setItems, showToast }: { items: StorageItem[]; set
   const files = items.filter((item) => item.type === "file");
   const usedBytes = files.reduce((total, file) => total + (file.size ?? 0), 0);
   const fileSize = formatStorageSize;
-  const createFolder = () => {
+  const createFolder = async () => {
     const name = window.prompt("Folder name");
     if (!name?.trim()) return;
-    if (hasSiblingName(items, folderId, name)) {
+    const trimmed = name.trim();
+    if (hasSiblingName(items, folderId, trimmed)) {
       showToast("A folder or file with that name already exists here");
       return;
     }
-    setItems((current) => [...current, { id: `folder-${Date.now()}`, name: name.trim(), type: "folder", parentId: folderId, updatedAt: "Just now", color: "amber" }]);
-    showToast("Folder created");
+    try {
+      const created = await studioApi.createStorageFolder({
+        name: trimmed,
+        parentId: folderId,
+        color: "amber",
+        projectId: currentFolder?.projectId ?? null,
+      });
+      setItems((current) => [...current.filter((entry) => entry.id !== created.id), created]);
+      showToast("Folder created");
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend offline: fall back to local folder creation
+      setItems((current) => [...current, { id: `folder-${Date.now()}`, name: trimmed, type: "folder", parentId: folderId, updatedAt: "Just now", color: "amber" }]);
+      showToast("Folder created");
+    }
   };
-  const renameItem = (item: StorageItem) => {
+  const renameItem = async (item: StorageItem) => {
     if (item.nameLocked) { showToast("Generated clip filenames are fixed / ファイル名は固定です"); return; }
     const name = window.prompt("New name", item.name);
     if (!name?.trim() || name.trim() === item.name) return;
-    if (hasSiblingName(items, item.parentId, name, item.id)) {
+    const trimmed = name.trim();
+    if (hasSiblingName(items, item.parentId, trimmed, item.id)) {
       showToast("A folder or file with that name already exists here");
       return;
     }
-    setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, name: name.trim(), updatedAt: "Just now" } : entry));
-    showToast("Item renamed");
+    try {
+      const updated = await studioApi.updateStorageItem(item.id, { name: trimmed });
+      setItems((current) => current.map((entry) => entry.id === updated.id ? updated : entry));
+      showToast("Item renamed");
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend offline: fall back to local rename
+      setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, name: trimmed, updatedAt: "Just now" } : entry));
+      showToast("Item renamed");
+    }
   };
-  const deleteItem = (item: StorageItem) => {
+  const deleteItem = async (item: StorageItem) => {
     const nestedIds = getStorageDescendantIds(items, item.id);
     const count = nestedIds.size - 1;
     if (!window.confirm(`Delete “${item.name}”${count ? ` and its ${count} item${count === 1 ? "" : "s"}` : ""}? This cannot be undone.`)) return;
+    try {
+      await studioApi.deleteStorageItem(item.id);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend offline: fall back to local delete
+    }
     setItems((current) => current.filter((entry) => !nestedIds.has(entry.id)));
     setSelectedIds((current) => current.filter((id) => !nestedIds.has(id)));
     if (folderId && nestedIds.has(folderId)) setFolderId(null);
     showToast("Item deleted");
   };
+  const deleteSelectedItems = async () => {
+    const selectedItems = items.filter((item) => selectedIds.includes(item.id));
+    if (!selectedItems.length) return;
+    if (!window.confirm(`Delete ${selectedItems.length} selected items? This cannot be undone.`)) return;
+    const deletedIds = new Set<string>();
+    for (const item of selectedItems) {
+      if (deletedIds.has(item.id)) continue;
+      try {
+        await studioApi.deleteStorageItem(item.id);
+      } catch (err) {
+        if (err instanceof ApiClientError) {
+          showToast(err.message);
+          if (deletedIds.size > 0) {
+            setItems((current) => current.filter((entry) => !deletedIds.has(entry.id)));
+            setSelectedIds((current) => current.filter((id) => !deletedIds.has(id)));
+            if (folderId && deletedIds.has(folderId)) setFolderId(null);
+          }
+          return;
+        }
+        // Backend offline: fall back to local delete
+      }
+      for (const descendantId of getStorageDescendantIds(items, item.id)) {
+        deletedIds.add(descendantId);
+      }
+    }
+    setItems((current) => current.filter((entry) => !deletedIds.has(entry.id)));
+    setSelectedIds((current) => current.filter((id) => !deletedIds.has(id)));
+    if (folderId && deletedIds.has(folderId)) setFolderId(null);
+    showToast("Selected items deleted");
+  };
   const downloadItem = async (item: StorageItem) => {
     try {
+      try {
+        const response = await fetch(studioApi.getStorageDownloadUrl(item.id));
+        if (response.ok) {
+          const blob = await response.blob();
+          const filename = item.type === "folder" ? `${item.name}.zip` : item.name;
+          triggerDownload(blob, filename);
+          return;
+        }
+        let message = `Could not download ${item.name}`;
+        let errorCode: string | undefined;
+        try {
+          const err = (await response.json()) as { error?: string; errorCode?: string };
+          if (err.error) message = err.error;
+          if (err.errorCode) errorCode = err.errorCode;
+        } catch {
+          // ignore non-JSON error body
+        }
+        throw new ApiClientError(message, response.status, errorCode);
+      } catch (err) {
+        if (err instanceof ApiClientError) {
+          showToast(err.message);
+          return;
+        }
+        // Backend offline: fall back to client-side download / ZIP generation
+      }
       if (item.type === "folder") {
         const archive = await makeFolderArchive(item, items);
         triggerDownload(archive, `${item.name}.zip`);
@@ -1583,11 +1676,27 @@ function StorageView({ items, setItems, showToast }: { items: StorageItem[]; set
       showToast(`Could not download ${item.name}`);
     }
   };
-  const uploadFile = (file?: File) => {
+  const uploadFile = async (file?: File) => {
     if (!file) return;
     if (items.some((item) => item.parentId === folderId && item.name.toLowerCase() === file.name.toLowerCase())) {
       showToast("A folder or file with that name already exists here");
       return;
+    }
+    try {
+      const uploaded = await studioApi.uploadStorageFile(file, {
+        parentId: folderId,
+        color: "blue",
+        projectId: currentFolder?.projectId ?? null,
+      });
+      setItems((current) => [...current.filter((entry) => entry.id !== uploaded.id), uploaded]);
+      showToast("File uploaded");
+      return;
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return;
+      }
+      // Backend offline: fall back to local DataURL storage with 2 MB limit
     }
     if (file.size > 2_000_000) {
       showToast("Demo uploads are limited to 2 MB so the file can be saved in this browser");
@@ -1608,12 +1717,12 @@ function StorageView({ items, setItems, showToast }: { items: StorageItem[]; set
   };
   const selectedCount = selectedIds.length;
   return <div className="page-content storage-page storage-manager">
-    <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-icon library-eyebrow"><Library size={13} /></span> YOUR FILES & PROJECTS</div><h1>Storage</h1><p>Keep project folders and audio files neat, together, and ready to use.</p></div><div className="storage-heading-actions"><button className="button button-quiet" onClick={createFolder}><FolderPlus size={15} /> New folder</button><label className="button button-dark upload-storage-button"><Upload size={15} /> Upload file<input type="file" accept="audio/*,.wav,.mp3,.m4a,.aiff" onChange={(event) => { uploadFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label></div></div>
+    <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-icon library-eyebrow"><Library size={13} /></span> YOUR FILES & PROJECTS</div><h1>Storage</h1><p>Keep project folders and audio files neat, together, and ready to use.</p></div><div className="storage-heading-actions"><button className="button button-quiet" onClick={() => void createFolder()}><FolderPlus size={15} /> New folder</button><label className="button button-dark upload-storage-button"><Upload size={15} /> Upload file<input type="file" accept="audio/*,.wav,.mp3,.m4a,.aiff" onChange={(event) => { void uploadFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label></div></div>
     <div className="storage-stats"><div><span className="stats-icon blue"><FileMusic size={17} /></span><span><small>FILES</small><strong>{files.length} <i>audio files</i></strong></span></div><div><span className="stats-icon lilac"><Folder size={17} /></span><span><small>FOLDERS</small><strong>{folders.length} <i>projects & folders</i></strong></span></div><div><span className="stats-icon peach"><Disc3 size={17} /></span><span><small>STORAGE USED</small><strong>{(usedBytes / 1_000_000).toFixed(1)} <i>MB of 2 GB</i></strong></span></div><button onClick={() => showToast("Your files are saved in this browser")}><span className="storage-health"><Check size={14} /></span> Demo storage</button></div>
     <div className="storage-library storage-manager-panel"><div className="storage-library-head"><div><h2>Project files</h2><span>{visibleItems.length} items</span></div><div className="storage-controls"><label className="storage-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search this folder..." /></label><button className="sort-button" onClick={() => setSortDescending((current) => !current)}><SlidersHorizontal size={15} /> {sortDescending ? "Z–A" : "A–Z"} <ChevronDown size={14} /></button></div></div>
       <div className="storage-breadcrumb"><button onClick={() => setFolderId(null)} className={!folderId ? "active" : ""}><Home size={13} /> All files</button>{currentFolder && <><ChevronRight size={13} /><span>{currentFolder.name}</span></>}</div>
-      {visibleItems.length ? <div className="storage-table"><div className="storage-table-header"><span><input aria-label="Select all files" type="checkbox" checked={visibleItems.length > 0 && visibleItems.every((item) => selectedIds.includes(item.id))} onChange={(event) => setSelectedIds(event.target.checked ? visibleItems.map((item) => item.id) : [])} /> NAME</span><span>TYPE</span><span>SIZE</span><span>LAST UPDATED</span><span>ACTIONS</span></div>{visibleItems.map((item) => <div className={`storage-table-row ${selectedIds.includes(item.id) ? "checked" : ""}`} key={item.id}><span className="storage-file-name"><input type="checkbox" aria-label={`Select ${item.name}`} checked={selectedIds.includes(item.id)} onChange={(event) => setSelectedIds((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} /><button className={`storage-item-icon ${item.type} ${item.color}`} onClick={() => item.type === "folder" && setFolderId(item.id)}>{item.type === "folder" ? <Folder size={17} /> : <FileAudio size={17} />}</button><button className="storage-item-title" onClick={() => item.type === "folder" ? setFolderId(item.id) : downloadItem(item)}><strong>{item.name}</strong>{item.type === "file" && <small>{item.format === "META" ? "Clip metadata" : `${item.format} audio`}</small>}</button></span><span className="storage-type">{item.type === "folder" ? "Folder" : item.format}</span><span className="storage-size">{item.type === "folder" ? `${items.filter((entry) => entry.parentId === item.id).length} items` : fileSize(item.size)}</span><span className="storage-updated">{item.updatedAt}</span><span className="storage-actions">{item.type === "file" && (item.audioUrl || item.content?.startsWith("data:audio/")) && <AudioPreviewButton className="storage-audio-preview" src={item.audioUrl ?? item.content!} name={item.name} />}<button title="Download" aria-label={`Download ${item.name}`} onClick={() => void downloadItem(item)}><Download size={15} /></button><button title="Rename" aria-label={`Rename ${item.name}`} onClick={() => renameItem(item)}><Pencil size={14} /></button><button title="Delete" aria-label={`Delete ${item.name}`} onClick={() => deleteItem(item)}><Trash2 size={14} /></button></span></div>)}</div> : <div className="storage-empty"><span><Folder size={22} /></span><strong>This folder is empty</strong><p>Upload an audio file or create a folder to get started.</p><div><button className="button button-quiet" onClick={createFolder}><FolderPlus size={14} /> New folder</button><label className="button button-primary upload-storage-button"><Upload size={14} /> Upload file<input type="file" accept="audio/*,.wav,.mp3,.m4a,.aiff" onChange={(event) => { uploadFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label></div></div>}
-      {selectedCount > 0 && <div className="storage-bulkbar"><span>{selectedCount} selected</span><button onClick={() => selectedIds.forEach((id) => { const item = items.find((entry) => entry.id === id); if (item) void downloadItem(item); })}><Download size={14} /> Download selected</button><button onClick={() => { const selectedItems = items.filter((item) => selectedIds.includes(item.id)); if (!window.confirm(`Delete ${selectedItems.length} selected items? This cannot be undone.`)) return; const ids = new Set(selectedItems.map((item) => item.id)); setItems((current) => current.filter((item) => !ids.has(item.id))); setSelectedIds([]); showToast("Selected items deleted"); }}><Trash2 size={14} /> Delete selected</button></div>}
+      {visibleItems.length ? <div className="storage-table"><div className="storage-table-header"><span><input aria-label="Select all files" type="checkbox" checked={visibleItems.length > 0 && visibleItems.every((item) => selectedIds.includes(item.id))} onChange={(event) => setSelectedIds(event.target.checked ? visibleItems.map((item) => item.id) : [])} /> NAME</span><span>TYPE</span><span>SIZE</span><span>LAST UPDATED</span><span>ACTIONS</span></div>{visibleItems.map((item) => <div className={`storage-table-row ${selectedIds.includes(item.id) ? "checked" : ""}`} key={item.id}><span className="storage-file-name"><input type="checkbox" aria-label={`Select ${item.name}`} checked={selectedIds.includes(item.id)} onChange={(event) => setSelectedIds((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} /><button className={`storage-item-icon ${item.type} ${item.color}`} onClick={() => item.type === "folder" && setFolderId(item.id)}>{item.type === "folder" ? <Folder size={17} /> : <FileAudio size={17} />}</button><button className="storage-item-title" onClick={() => item.type === "folder" ? setFolderId(item.id) : void downloadItem(item)}><strong>{item.name}</strong>{item.type === "file" && <small>{item.format === "META" ? "Clip metadata" : `${item.format} audio`}</small>}</button></span><span className="storage-type">{item.type === "folder" ? "Folder" : item.format}</span><span className="storage-size">{item.type === "folder" ? `${items.filter((entry) => entry.parentId === item.id).length} items` : fileSize(item.size)}</span><span className="storage-updated">{item.updatedAt}</span><span className="storage-actions">{item.type === "file" && (item.audioUrl || item.content?.startsWith("data:audio/")) && <AudioPreviewButton className="storage-audio-preview" src={item.audioUrl ?? item.content!} name={item.name} />}<button title="Download" aria-label={`Download ${item.name}`} onClick={() => void downloadItem(item)}><Download size={15} /></button><button title="Rename" aria-label={`Rename ${item.name}`} onClick={() => void renameItem(item)}><Pencil size={14} /></button><button title="Delete" aria-label={`Delete ${item.name}`} onClick={() => void deleteItem(item)}><Trash2 size={14} /></button></span></div>)}</div> : <div className="storage-empty"><span><Folder size={22} /></span><strong>This folder is empty</strong><p>Upload an audio file or create a folder to get started.</p><div><button className="button button-quiet" onClick={() => void createFolder()}><FolderPlus size={14} /> New folder</button><label className="button button-primary upload-storage-button"><Upload size={14} /> Upload file<input type="file" accept="audio/*,.wav,.mp3,.m4a,.aiff" onChange={(event) => { void uploadFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label></div></div>}
+      {selectedCount > 0 && <div className="storage-bulkbar"><span>{selectedCount} selected</span><button onClick={() => selectedIds.forEach((id) => { const item = items.find((entry) => entry.id === id); if (item) void downloadItem(item); })}><Download size={14} /> Download selected</button><button onClick={() => void deleteSelectedItems()}><Trash2 size={14} /> Delete selected</button></div>}
     </div>
   </div>;
 }
