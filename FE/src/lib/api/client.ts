@@ -11,6 +11,18 @@ import type {
 type DataResponse<T> = { data: T };
 type ErrorResponse = { error?: string; errorCode?: string };
 
+export class ApiClientError extends Error {
+  status: number;
+  errorCode?: string;
+
+  constructor(message: string, status: number, errorCode?: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.errorCode = errorCode;
+  }
+}
+
 export type StartGenerationPayload = {
   serviceId?: string;
   mode?: string;
@@ -58,13 +70,15 @@ async function requestData<T>(endpoint: string, init?: RequestInit): Promise<T> 
 
   if (!response.ok) {
     let message = `Request failed (${response.status}): ${endpoint}`;
+    let errorCode: string | undefined;
     try {
       const err = (await response.json()) as ErrorResponse;
       if (err.error) message = err.error;
+      if (err.errorCode) errorCode = err.errorCode;
     } catch {
       // ignore non-JSON error body
     }
-    throw new Error(message);
+    throw new ApiClientError(message, response.status, errorCode);
   }
 
   const payload = (await response.json()) as DataResponse<T>;

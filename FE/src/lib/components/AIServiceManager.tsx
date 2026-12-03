@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Check, Cloud, Cpu, ExternalLink, Pencil, Plus, Radio, Server, ShieldCheck, Trash2, X } from "lucide-react";
-import { studioApi } from "../api/client";
+import { ApiClientError, studioApi } from "../api/client";
 import type { AIService } from "../types";
 
 type Draft = Pick<AIService, "name" | "deployment" | "provider" | "baseUrl" | "model">;
@@ -39,8 +39,12 @@ export default function AIServiceManager({ services, onChange, onDefaultChange, 
         onChange(services.map((service) => service.id === editingId ? updated : service));
         onToast("AI service updated");
       } catch (err) {
+        if (err instanceof ApiClientError) {
+          onToast(err.message);
+          return;
+        }
         onChange(services.map((service) => service.id === editingId ? { ...service, ...draft, name: draft.name.trim(), baseUrl: normalizedUrl, model: draft.model.trim(), connection: "unknown" } : service));
-        onToast(err instanceof Error ? `Saved locally (${err.message})` : "AI service updated locally");
+        onToast("Backend offline: AI service updated locally");
       }
     } else {
       try {
@@ -56,9 +60,13 @@ export default function AIServiceManager({ services, onChange, onDefaultChange, 
         onChange([...services, created]);
         onToast("AI service added");
       } catch (err) {
+        if (err instanceof ApiClientError) {
+          onToast(err.message);
+          return;
+        }
         const service: AIService = { ...draft, id: `ai-${Date.now()}`, name: draft.name.trim(), baseUrl: normalizedUrl, model: draft.model.trim(), enabled: true, isDefault: services.length === 0, connection: "unknown" };
         onChange([...services, service]);
-        onToast(err instanceof Error ? `Added locally (${err.message})` : "AI service added locally");
+        onToast("Backend offline: AI service added locally");
       }
     }
     setDraft(null);
@@ -67,12 +75,18 @@ export default function AIServiceManager({ services, onChange, onDefaultChange, 
   const makeDefault = async (id: string) => {
     try {
       await studioApi.updateAIService(id, { isDefault: true, enabled: true });
-    } catch {
-      // fallback to local state when backend is offline
+      onChange(services.map((service) => ({ ...service, isDefault: service.id === id, enabled: service.id === id ? true : service.enabled })));
+      onDefaultChange(id);
+      onToast("Default generation service changed");
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        onToast(err.message);
+        return;
+      }
+      onChange(services.map((service) => ({ ...service, isDefault: service.id === id, enabled: service.id === id ? true : service.enabled })));
+      onDefaultChange(id);
+      onToast("Backend offline: default generation service changed locally");
     }
-    onChange(services.map((service) => ({ ...service, isDefault: service.id === id, enabled: service.id === id ? true : service.enabled })));
-    onDefaultChange(id);
-    onToast("Default generation service changed");
   };
   const toggleEnabled = async (id: string) => {
     const target = services.find((service) => service.id === id);
@@ -83,10 +97,15 @@ export default function AIServiceManager({ services, onChange, onDefaultChange, 
     }
     try {
       await studioApi.updateAIService(id, { enabled: !target.enabled });
-    } catch {
-      // fallback to local state when backend is offline
+      onChange(services.map((service) => service.id === id ? { ...service, enabled: !service.enabled } : service));
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        onToast(err.message);
+        return;
+      }
+      onChange(services.map((service) => service.id === id ? { ...service, enabled: !service.enabled } : service));
+      onToast("Backend offline: service status updated locally");
     }
-    onChange(services.map((service) => service.id === id ? { ...service, enabled: !service.enabled } : service));
   };
   const removeService = async (service: AIService) => {
     if (services.length === 1) { onToast("Keep at least one AI service configured"); return; }
