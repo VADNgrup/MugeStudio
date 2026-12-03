@@ -389,6 +389,32 @@ export default function StudioApp() {
       });
     return () => { cancelled = true; };
   }, [currentProject.id]);
+  const syncProjectLogs = useCallback(async (projectIdToSync: string, options?: { isCancelled?: () => boolean }) => {
+    if (!projectIdToSync) return;
+    try {
+      const remoteLogs = await studioApi.getProjectLogs(projectIdToSync);
+      if (options?.isCancelled?.() || !mountedRef.current) return;
+      if (!Array.isArray(remoteLogs) || remoteLogs.length === 0) return;
+      const sortedRemoteLogs = [...remoteLogs].sort((a, b) => {
+        const timeA = Date.parse(a.createdAt);
+        const timeB = Date.parse(b.createdAt);
+        if (!Number.isNaN(timeA) && !Number.isNaN(timeB)) return timeB - timeA;
+        return 0;
+      });
+      setLogs((current) => [
+        ...sortedRemoteLogs,
+        ...current.filter((log) => log.projectId !== projectIdToSync),
+      ]);
+    } catch {
+      // Backend offline: keep existing local logs
+    }
+  }, [setLogs]);
+  const isLogsView = view === "logs";
+  useEffect(() => {
+    let cancelled = false;
+    void syncProjectLogs(currentProject.id, { isCancelled: () => cancelled });
+    return () => { cancelled = true; };
+  }, [currentProject.id, isLogsView, syncProjectLogs]);
   useEffect(() => {
     let cancelled = false;
     studioApi.getAIServices()
@@ -556,6 +582,7 @@ export default function StudioApp() {
         setStorageItems((current) => upsertGeneratedAudioFile(upsertClipMetadataFile(current, completed, currentProject.id, currentProject.name), completed, currentProject.id, currentProject.name));
         setSounds((current) => [{ name: completed.name, type: record.isDemo ? "AI generation (demo)" : "AI generation", duration: completed.duration, size: "Audio", color: completed.color, audioUrl: resolvedAudioUrl }, ...current]);
         addLog("Sound generated", `Saved “${completed.name}” as ${completed.generation!.fileName}`, "generate");
+        void syncProjectLogs(currentProject.id);
         showToast(record.isDemo ? "Demo clip saved from backend" : "AI clip generated and saved");
       } else {
         const finalStatus = currentStatus === "canceled" ? "canceled" : "failed";
@@ -563,6 +590,7 @@ export default function StudioApp() {
           ...item,
           generation: { ...item.generation!, generationId, status: finalStatus },
         } : item));
+        void syncProjectLogs(currentProject.id);
         showToast(record?.error?.message || `Generation ${finalStatus}`);
       }
     } catch (err) {
@@ -662,6 +690,7 @@ export default function StudioApp() {
       await studioApi.cancelGeneration(generationId);
       if (!mountedRef.current) return;
       markCanceled();
+      void syncProjectLogs(currentProject.id);
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof ApiClientError) {
