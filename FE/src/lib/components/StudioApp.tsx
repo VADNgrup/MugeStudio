@@ -49,7 +49,8 @@ import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import ApiGuide from "./ApiGuide";
 import AIServiceManager from "./AIServiceManager";
-import { studioApi } from "../api/client";
+import { ApiClientError, studioApi } from "../api/client";
+import type { GenerationRecord } from "../api/client";
 import { resolveMediaUrl } from "../api/endpoints";
 import { initialAIServices, initialClips, initialProjects, initialTracks, storedSounds } from "../data/seed";
 import { useStudioData } from "../hooks/use-studio-data";
@@ -157,6 +158,24 @@ function findAvailableClipStart(desired: number, width: number, trackClips: Clip
   return candidates.find((position) => !trackClips.some((clip) => clip.id !== excludedId && position < clip.start + clip.width - 0.05 && position + width > clip.start + 0.05)) ?? null;
 }
 
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const onAbort = () => {
+      window.clearTimeout(timerId);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timerId = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export default function StudioApp() {
   const router = useRouter();
   const pathname = usePathname();
@@ -196,6 +215,22 @@ export default function StudioApp() {
   const generating = activeGenerations > 0;
   const [modal, setModal] = useState<"import" | "project" | null>(null);
   const [toast, setToast] = useState("");
+  const mountedRef = useRef(true);
+  const pollControllersRef = useRef<Set<AbortController>>(new Set());
+  const fallbackTimersRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controllers = pollControllersRef.current;
+    const timers = fallbackTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      controllers.forEach((controller) => controller.abort());
+      controllers.clear();
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
   const showToast = (message: string) => {
     setToast(message);
@@ -278,7 +313,7 @@ export default function StudioApp() {
       showToast("Add and enable an AI service before generating sound");
       return;
     }
-    const clipSettings = { ...settings, durationSeconds: Math.max(1, Math.min(30, settings.durationSeconds)) };
+    const clipSettings = { ...settings, durationSeconds: Math.max(1, Math.min(30, Math.round(settings.durationSeconds))) };
     if (generateMode === "prompt" && clipSettings.prompt.trim().length < 4) {
       showToast("Add a little more detail to your prompt");
       return;
@@ -310,31 +345,46 @@ export default function StudioApp() {
     setStorageItems((current) => upsertClipMetadataFile(current, clip, currentProject.id, currentProject.name));
     addLog("Generation started", `Started “${clip.name}” with ${activeService.name}`, "generate");
 
+    const controller = new AbortController();
+    pollControllersRef.current.add(controller);
+
     try {
       const started = await studioApi.startGeneration(currentProject.id, {
         serviceId: activeService.id,
         mode: generateMode,
         clipName,
         input: clipSettings,
-      });
+      }, { signal: controller.signal });
+      if (!mountedRef.current || controller.signal.aborted) return;
+
       const generationId = started.generationId;
       setClips((current) => current.map((item) => item.id === id ? {
         ...item,
         generation: { ...item.generation!, generationId, status: started.status, isDemo: started.isDemo },
       } : item));
 
-      let record = started;
+      let record: GenerationRecord | null = null;
+      let currentStatus = started.status;
       const deadline = Date.now() + 180_000;
-      while ((record.status === "queued" || record.status === "running") && Date.now() < deadline) {
-        await new Promise((resolve) => window.setTimeout(resolve, 800));
-        record = await studioApi.getGeneration(generationId);
+      while ((currentStatus === "queued" || currentStatus === "running") && Date.now() < deadline) {
+        await waitWithAbort(800, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
+        record = await studioApi.getGeneration(generationId, { signal: controller.signal });
+        if (!mountedRef.current || controller.signal.aborted) return;
+        currentStatus = record.status;
         setClips((current) => current.map((item) => item.id === id ? {
           ...item,
-          generation: { ...item.generation!, status: record.status },
+          generation: { ...item.generation!, status: currentStatus },
         } : item));
       }
 
-      if (record.status === "succeeded" && record.result) {
+      if (!record && mountedRef.current && !controller.signal.aborted) {
+        record = await studioApi.getGeneration(generationId, { signal: controller.signal });
+        if (!mountedRef.current || controller.signal.aborted) return;
+        currentStatus = record.status;
+      }
+
+      if (record && record.status === "succeeded" && record.result) {
         const resolvedAudioUrl = resolveMediaUrl(record.result.audioUrl) ?? record.result.audioUrl;
         const completed: Clip = {
           ...clip,
@@ -355,20 +405,36 @@ export default function StudioApp() {
         addLog("Sound generated", `Saved “${completed.name}” as ${completed.generation!.fileName}`, "generate");
         showToast(record.isDemo ? "Demo clip saved from backend" : "AI clip generated and saved");
       } else {
+        const finalStatus = currentStatus === "canceled" ? "canceled" : "failed";
         setClips((current) => current.map((item) => item.id === id ? {
           ...item,
-          generation: { ...item.generation!, generationId, status: record.status === "canceled" ? "canceled" : "failed" },
+          generation: { ...item.generation!, generationId, status: finalStatus },
         } : item));
-        showToast(record.error?.message || `Generation ${record.status}`);
+        showToast(record?.error?.message || `Generation ${finalStatus}`);
       }
       setActiveGenerations((count) => Math.max(0, count - 1));
-    } catch {
-      // Backend unreachable or unsupported: fall back to local demo simulation
+    } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        if (mountedRef.current) setActiveGenerations((count) => Math.max(0, count - 1));
+        return;
+      }
+      if (err instanceof ApiClientError) {
+        setClips((current) => current.map((item) => item.id === id ? {
+          ...item,
+          generation: { ...item.generation!, status: "failed" },
+        } : item));
+        setActiveGenerations((count) => Math.max(0, count - 1));
+        showToast(err.message);
+        return;
+      }
+      // Backend unreachable (network error): fall back to local demo simulation
       setClips((current) => current.map((item) => item.id === id ? {
         ...item,
         generation: { ...item.generation!, status: "running" },
       } : item));
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        fallbackTimersRef.current.delete(timerId);
+        if (!mountedRef.current) return;
         const completed: Clip = { ...clip, generation: { ...clip.generation!, status: "succeeded" } };
         setClips((current) => current.map((item) => item.id === id ? completed : item));
         setStorageItems((current) => upsertGeneratedAudioFile(upsertClipMetadataFile(current, completed, currentProject.id, currentProject.name), completed, currentProject.id, currentProject.name));
@@ -377,6 +443,9 @@ export default function StudioApp() {
         setActiveGenerations((count) => Math.max(0, count - 1));
         showToast("Backend offline — saved local demo clip");
       }, 1500);
+      fallbackTimersRef.current.add(timerId);
+    } finally {
+      pollControllersRef.current.delete(controller);
     }
   }
 
@@ -852,7 +921,7 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
     if (!clip.generation) return;
     setEditingClipId(clip.id);
     setEditName(clip.name);
-    setEditSettings({ ...clip.generation.settings, durationSeconds: Math.max(1, Math.min(10, clip.generation.settings.durationSeconds)), effects: [...clip.generation.settings.effects] });
+    setEditSettings({ ...clip.generation.settings, durationSeconds: Math.max(1, Math.min(30, Math.round(clip.generation.settings.durationSeconds))), effects: [...clip.generation.settings.effects] });
   };
   const closeEditor = () => { setEditingClipId(null); setEditSettings(null); setEditName(""); };
   const saveEditedMetadata = () => {
@@ -863,7 +932,7 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
   };
   const copySettings = (clip: Clip) => {
     if (!clip.generation) return;
-    const copied = { ...clip.generation.settings, durationSeconds: Math.max(1, Math.min(10, clip.generation.settings.durationSeconds)) };
+    const copied = { ...clip.generation.settings, durationSeconds: Math.max(1, Math.min(30, Math.round(clip.generation.settings.durationSeconds))) };
     setPrompt(copied.prompt); setInstrument(copied.instrument); setMood(copied.mood); setBpm(copied.bpm);
     setMusicalKey(copied.key); setDurationSeconds(copied.durationSeconds); setEffects([...copied.effects]); setNegativePrompt(copied.negativePrompt);
     window.setTimeout(() => document.getElementById("sound-prompt")?.scrollIntoView({ behavior: "smooth", block: "center" }), 0);
@@ -880,7 +949,7 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
       <label>MOOD / ムード<select value={value.mood} onChange={(event) => update({ mood: event.target.value })}>{moodOptions.map(([item, ja]) => <option key={item} value={item}>{item} / {ja}</option>)}</select></label>
       <label>TEMPO / テンポ<div className="tempo-input"><input type="number" min="40" max="240" value={value.bpm} onChange={(event) => update({ bpm: Math.max(40, Math.min(240, Number(event.target.value) || 40)) })} /><span>BPM</span></div></label>
       <label>KEY / 調<select value={value.key} onChange={(event) => update({ key: event.target.value })}>{["C major", "C minor", "D major", "D minor", "E minor", "F major", "G major", "A minor"].map((item) => <option key={item}>{item}</option>)}</select></label>
-      <label>DURATION / 長さ（秒）<div className="tempo-input"><input type="number" min="1" max="10" step="0.5" value={value.durationSeconds} onChange={(event) => update({ durationSeconds: Math.max(1, Math.min(10, Number(event.target.value) || 1)) })} /><span>SEC / 秒</span></div></label>
+      <label>DURATION / 長さ（秒）<div className="tempo-input"><input type="number" min="1" max="30" step="1" value={value.durationSeconds} onChange={(event) => update({ durationSeconds: Math.max(1, Math.min(30, Math.round(Number(event.target.value) || 1))) })} /><span>SEC / 秒</span></div></label>
     </div>
     <div className="effect-row"><span className="effect-title"><SlidersHorizontal size={15} /> EFFECTS / エフェクト</span>{effectOptions.map((effect) => <button type="button" className={`effect-chip ${value.effects.includes(effect) ? "active" : ""}`} key={`${idPrefix}-${effect}`} onClick={() => update({ effects: value.effects.includes(effect) ? value.effects.filter((item) => item !== effect) : [...value.effects, effect] })}><span>{value.effects.includes(effect) ? "◉" : "+"}</span>{effect} / {effectNames[effect]}</button>)}</div>
     <label className="negative-prompt-field">AVOID / 除外したい音<input value={value.negativePrompt} onChange={(event) => update({ negativePrompt: event.target.value })} placeholder="e.g. vocals, harsh distortion / ボーカル、強い歪み" /></label>

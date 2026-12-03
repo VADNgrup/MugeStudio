@@ -30,6 +30,16 @@ export type StartGenerationPayload = {
   input: GenerationSettings;
 };
 
+export type StartGenerationResponse = {
+  generationId: string;
+  projectId: string;
+  serviceId: string;
+  versionNo: number;
+  status: GenerationStatus;
+  isDemo: boolean;
+  pollUrl: string;
+};
+
 export type GenerationRecord = {
   generationId: string;
   projectId: string;
@@ -133,13 +143,16 @@ export const studioApi = {
       { method: "POST" },
     ),
 
-  startGeneration: (projectId: string, body: StartGenerationPayload) =>
-    requestData<GenerationRecord>(apiEndpoints.projectGenerations(projectId), {
+  startGeneration: (projectId: string, body: StartGenerationPayload, init?: { signal?: AbortSignal }) =>
+    requestData<StartGenerationResponse>(apiEndpoints.projectGenerations(projectId), {
       method: "POST",
       body: JSON.stringify(body),
+      signal: init?.signal,
     }),
-  getGeneration: (generationId: string) =>
-    requestData<GenerationRecord>(apiEndpoints.generation(generationId)),
+  getGeneration: (generationId: string, init?: { signal?: AbortSignal }) =>
+    requestData<GenerationRecord>(apiEndpoints.generation(generationId), {
+      signal: init?.signal,
+    }),
   listProjectGenerations: (projectId: string) =>
     requestData<GenerationRecord[]>(apiEndpoints.projectGenerations(projectId)),
   updateGeneration: (
