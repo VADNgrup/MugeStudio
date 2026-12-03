@@ -109,7 +109,12 @@ export const studioApi = {
       method: "DELETE",
     }),
   checkAIServiceHealth: (serviceId: string) =>
-    requestData<{ service: AIService; ok: boolean; detail?: string }>(
+    requestData<{
+      service: AIService;
+      online: boolean;
+      latencyMs?: number | null;
+      message?: string;
+    }>(
       apiEndpoints.aiServiceHealth(serviceId),
       { method: "POST" },
     ),
