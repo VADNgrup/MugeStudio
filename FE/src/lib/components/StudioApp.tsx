@@ -158,6 +158,116 @@ function findAvailableClipStart(desired: number, width: number, trackClips: Clip
   return candidates.find((position) => !trackClips.some((clip) => clip.id !== excludedId && position < clip.start + clip.width - 0.05 && position + width > clip.start + 0.05)) ?? null;
 }
 
+function normalizeGenerationSettings(record: GenerationRecord): GenerationSettings {
+  const settings = record.settings;
+  return {
+    prompt: settings?.prompt ?? record.prompt ?? "",
+    instrument: settings?.instrument ?? "Piano",
+    mood: settings?.mood ?? "Lo-fi",
+    bpm: typeof settings?.bpm === "number" && Number.isFinite(settings.bpm) ? settings.bpm : 96,
+    key: settings?.key ?? "C minor",
+    durationSeconds: typeof settings?.durationSeconds === "number" && Number.isFinite(settings.durationSeconds)
+      ? Math.max(1, Math.min(30, Math.round(settings.durationSeconds)))
+      : 8,
+    effects: Array.isArray(settings?.effects) ? settings.effects : [],
+    negativePrompt: settings?.negativePrompt ?? "",
+  };
+}
+
+function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: GenerationRecord[], projectTracks: Track[]): Clip[] {
+  if (!records.length) return currentClips;
+
+  const recordByGenerationId = new Map(records.map((record) => [record.generationId, record]));
+  const matchedGenerationIds = new Set<string>();
+
+  const merged: Clip[] = currentClips.map((clip) => {
+    const generationId = clip.generation?.generationId;
+    if (!generationId) return clip;
+    const record = recordByGenerationId.get(generationId);
+    if (!record || !clip.generation) return clip;
+
+    matchedGenerationIds.add(generationId);
+    const settings = normalizeGenerationSettings(record);
+    const durationSeconds = record.result?.durationSeconds ?? settings.durationSeconds;
+    const resolvedAudioUrl = resolveMediaUrl(record.result?.audioUrl);
+
+    return {
+      ...clip,
+      name: record.clipName?.trim() || clip.name,
+      duration: formatClipDuration(durationSeconds),
+      audioUrl: resolvedAudioUrl ?? clip.audioUrl,
+      generation: {
+        ...clip.generation,
+        generationId: record.generationId,
+        status: record.status,
+        serviceId: record.serviceId || clip.generation.serviceId,
+        settings,
+        fileName: record.result?.fileName ?? clip.generation.fileName,
+        metadataFileName: clip.generation.metadataFileName || `${clip.id}.meta`,
+        projectId: record.projectId || clip.generation.projectId,
+        audioUrl: resolvedAudioUrl ?? clip.generation.audioUrl,
+        createdAt: record.createdAt || clip.generation.createdAt,
+        isDemo: record.isDemo,
+      },
+    };
+  });
+
+  const existingIds = new Set(merged.map((clip) => clip.id));
+  const availableTracks = projectTracks.length ? projectTracks : initialTracks;
+
+  for (const record of records) {
+    if (matchedGenerationIds.has(record.generationId)) continue;
+    const clipId = `gen-${record.generationId}`;
+    if (existingIds.has(clipId)) continue;
+
+    const settings = normalizeGenerationSettings(record);
+    const durationSeconds = record.result?.durationSeconds ?? settings.durationSeconds;
+    const width = Math.max(3, Math.min(100, (durationSeconds / timelineDurationSeconds) * 100));
+    const resolvedAudioUrl = resolveMediaUrl(record.result?.audioUrl);
+
+    let targetTrack = availableTracks[0];
+    let start = 0;
+    for (const candidate of availableTracks) {
+      const candidateStart = findAvailableClipStart(0, width, merged.filter((item) => item.trackId === candidate.id), "", true);
+      if (candidateStart !== null) {
+        targetTrack = candidate;
+        start = candidateStart;
+        break;
+      }
+    }
+
+    const fileName = record.result?.fileName ?? `${record.generationId}.wav`;
+    const clipName = record.clipName?.trim() || settings.prompt.trim().slice(0, 32) || `${settings.instrument} idea`;
+    const audioUrl = resolvedAudioUrl ?? (record.status === "succeeded" ? demoAudioForInstrument(settings.instrument) : undefined);
+
+    merged.push({
+      id: clipId,
+      name: clipName,
+      trackId: targetTrack.id,
+      start,
+      width,
+      color: targetTrack.color,
+      duration: formatClipDuration(durationSeconds),
+      audioUrl,
+      generation: {
+        generationId: record.generationId,
+        status: record.status,
+        serviceId: record.serviceId,
+        settings,
+        fileName,
+        metadataFileName: `${clipId}.meta`,
+        projectId: record.projectId,
+        audioUrl,
+        createdAt: record.createdAt,
+        isDemo: record.isDemo,
+      },
+    });
+    existingIds.add(clipId);
+  }
+
+  return merged;
+}
+
 function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -241,6 +351,24 @@ export default function StudioApp() {
   };
   const selected = clips.find((clip) => clip.id === selectedClip);
   useEffect(() => setBpm(currentProject.bpm), [currentProject.id, currentProject.bpm]);
+  const setClipsRef = useRef(setClips);
+  const tracksRef = useRef(tracks);
+  useEffect(() => {
+    setClipsRef.current = setClips;
+    tracksRef.current = tracks;
+  }, [setClips, tracks]);
+  useEffect(() => {
+    let cancelled = false;
+    studioApi.listProjectGenerations(currentProject.id)
+      .then((records) => {
+        if (cancelled || !records.length) return;
+        setClipsRef.current((current) => mergeGenerationRecordsIntoClips(current, records, tracksRef.current));
+      })
+      .catch(() => {
+        // Backend offline: keep local projectClips as-is
+      });
+    return () => { cancelled = true; };
+  }, [currentProject.id]);
   useEffect(() => {
     let cancelled = false;
     studioApi.getAIServices()
