@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -34,7 +35,8 @@ def test_ai_services_crud_ssrf_and_health(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("MUGE_DUMMY_DELAY_SECONDS", "0")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    # API keys must come from the DB only; an env var must have no effect.
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key-must-be-ignored")
 
     with _make_client(tmp_path) as client:
         # List seeded services
@@ -109,16 +111,86 @@ def test_ai_services_crud_ssrf_and_health(
         assert h_dummy.status_code == 200
         assert h_dummy.json()["data"]["online"] is True
 
-        # Health check: gemini-lyria reflects server GEMINI_API_KEY without leaking it
+        # Health check: gemini-lyria uses the API key stored in the DB (env var ignored)
         h_gemini_off = client.post("/api/ai-services/gemini-lyria-cloud/health")
         assert h_gemini_off.status_code == 200
         assert h_gemini_off.json()["data"]["online"] is False
+        assert h_gemini_off.json()["data"]["service"]["hasSecret"] is False
 
-        monkeypatch.setenv("GEMINI_API_KEY", "test-secret-key")
+        # Invalid API key format is rejected
+        bad_key = client.patch(
+            "/api/ai-services/gemini-lyria-cloud", json={"apiKey": "abc def"}
+        )
+        assert bad_key.status_code == 400
+        assert bad_key.json()["errorCode"] == "INVALID_API_KEY"
+
+        # Save API key via API -> stored in DB, never echoed back
+        set_key = client.patch(
+            "/api/ai-services/gemini-lyria-cloud", json={"apiKey": "  test-secret-key  "}
+        )
+        assert set_key.status_code == 200
+        assert set_key.json()["data"]["hasSecret"] is True
+        assert "apiKey" not in set_key.json()["data"]
+        assert "test-secret-key" not in set_key.text
+
+        listed = client.get("/api/ai-services")
+        assert "test-secret-key" not in listed.text
+
+        db_path = tmp_path / "data" / "mugestudio.db"
+        with sqlite3.connect(db_path) as raw:
+            stored = raw.execute(
+                "SELECT api_key FROM ai_services WHERE id = 'gemini-lyria-cloud'"
+            ).fetchone()[0]
+        assert stored == "test-secret-key"
+
         h_gemini_on = client.post("/api/ai-services/gemini-lyria-cloud/health")
         assert h_gemini_on.status_code == 200
         assert h_gemini_on.json()["data"]["online"] is True
         assert "test-secret-key" not in h_gemini_on.text
+
+        # Updating other fields without apiKey keeps the stored key
+        renamed = client.patch(
+            "/api/ai-services/gemini-lyria-cloud", json={"name": "Gemini Renamed"}
+        )
+        assert renamed.json()["data"]["hasSecret"] is True
+
+        # Empty string clears the key
+        cleared = client.patch("/api/ai-services/gemini-lyria-cloud", json={"apiKey": ""})
+        assert cleared.status_code == 200
+        assert cleared.json()["data"]["hasSecret"] is False
+
+        # Create a cloud service with an API key in one request
+        created_cloud = client.post(
+            "/api/ai-services",
+            json={
+                "name": "Cloud With Key",
+                "provider": "gemini-lyria",
+                "deployment": "cloud",
+                "baseUrl": "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "model": "lyria-3.5",
+                "apiKey": "another-secret",
+            },
+        )
+        assert created_cloud.status_code == 201
+        assert created_cloud.json()["data"]["hasSecret"] is True
+        assert "another-secret" not in created_cloud.text
+
+
+def test_legacy_runtime_db_is_migrated_with_api_key_column(tmp_path: Path) -> None:
+    from app.db.client import get_connection, migrate_schema
+
+    db_path = tmp_path / "legacy.db"
+    conn = get_connection(db_path, enable_wal=False)
+    try:
+        conn.execute(
+            "CREATE TABLE ai_services (id TEXT PRIMARY KEY, name TEXT NOT NULL, secret_ref TEXT)"
+        )
+        migrate_schema(conn)
+        migrate_schema(conn)  # idempotent
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(ai_services)")}
+    finally:
+        conn.close()
+    assert "api_key" in cols
 
 
 def test_async_generation_flow_and_audio_range_streaming(

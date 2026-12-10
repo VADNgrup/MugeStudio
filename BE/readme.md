@@ -21,12 +21,12 @@ It is built with **Python (FastAPI)** and **SQLite** (Python's built-in `sqlite3
 
 ## 1. What This Backend Does
 
-- **AI Service Management (`/api/ai-services`)**: Stores local/cloud AI service configurations in SQLite and runs server-side health checks (avoiding browser CORS issues and keeping cloud API keys strictly on the server).
+- **AI Service Management (`/api/ai-services`)**: Stores local/cloud AI service configurations in SQLite and runs server-side health checks (avoiding browser CORS issues; cloud API keys are stored in the local SQLite DB and never returned to the browser).
 - **Asynchronous Music Generation (`/api/projects/{projectId}/generations`)**: Accepts generation requests (`202 Accepted`), runs jobs in the background (`queued -> running -> succeeded | failed`), and lets the frontend poll progress via `GET /api/generations/{generationId}`.
 - **Provider Adapter Layer**: Abstracts different AI backends behind one interface:
   - `dummy` (`DummyProvider`): Offline demo provider that returns bundled WAV samples so every team member can test the full workflow without a GPU or API key.
   - `ace-step` (`AceStepProvider`): Adapter for local **ACE-Step 1.5** (`http://127.0.0.1:8001`).
-  - `gemini-lyria` (`GeminiLyriaProvider`): Adapter for **Google Gemini Lyria** cloud API (reads `GEMINI_API_KEY` from `.env`).
+  - `gemini-lyria` (`GeminiLyriaProvider`): Adapter for **Google Gemini Lyria** cloud API (reads the API key stored in the local SQLite DB, entered from the `/ai-services` UI).
 - **Audio Streaming (`/api/storage/files/{assetId}/content`)**: Streams WAV/MP3 files from local disk with automatic HTTP `Range` (`206 Partial Content`) support for browser seek/preview playback.
 - **Projects, Logs & Storage (`/api/projects`, `/api/storage`)**: Serves persistent project metadata, logs, and folder/file trees from SQLite.
 
@@ -121,7 +121,7 @@ Copy `.env.example` to `.env`:
   cp .env.example .env
   ```
 
-> **Security Note**: Never commit `.env` or any real API keys to Git. `.env` is already excluded by `.gitignore`.
+> **Security Note**: Never commit `.env`, `data/mugestudio.db`, or any real API keys to Git. Both are already excluded by `.gitignore`. Cloud API keys are not set in `.env`; they are entered from the `/ai-services` UI and stored in the local DB.
 
 ### Step 2: Install dependencies
 
@@ -190,7 +190,7 @@ On first startup, the server automatically creates `BE/data/mugestudio.db` from 
 - **AI Services**:
   - `dummy-audio` (default, enabled, offline demo provider)
   - `ace-step-local` (`http://127.0.0.1:8001`, enabled)
-  - `gemini-lyria-cloud` (disabled by default, references `GEMINI_API_KEY` env var)
+  - `gemini-lyria-cloud` (disabled by default; enter the API key from the `/ai-services` UI)
 - **Project**: `midnight-in-kyoto` with 3 tracks (`melody`, `drums`, `bass`), 3 demo audio assets, 6 timeline clips, 3 generation history entries, 4 storage items, and 4 project logs.
 
 ---
@@ -317,11 +317,14 @@ Response when finished (`200 OK`):
 
 ### Cloud: Gemini Lyria
 
-1. Add your API key to `MugeStudio/BE/.env`:
-   ```dotenv
-   GEMINI_API_KEY=your_actual_api_key_here
+1. Open the FE `/ai-services` page, click edit on **Gemini · Lyria 3.5**, paste your API key into the **API KEY** field, and save.
+   - Or via API (the key is write-only and never returned; responses only include `hasSecret`):
+   ```bash
+   curl -X PATCH http://127.0.0.1:8000/api/ai-services/gemini-lyria-cloud \
+     -H "Content-Type: application/json" -d '{"apiKey": "your_actual_api_key_here", "enabled": true}'
    ```
-2. Restart the FastAPI server, enable `gemini-lyria-cloud` via `PATCH /api/ai-services/gemini-lyria-cloud` (`{"enabled": true}`), and check health via `POST /api/ai-services/gemini-lyria-cloud/health`.
+2. The key is stored in the local SQLite DB (`ai_services.api_key` in `BE/data/mugestudio.db`, Git-ignored). No server restart is needed. Check health via `POST /api/ai-services/gemini-lyria-cloud/health`.
+   - To remove the key, send `{"apiKey": ""}`. `BE/db/template.db` (tracked in Git) never contains API keys.
 
 ---
 

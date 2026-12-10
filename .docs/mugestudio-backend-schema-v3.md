@@ -53,7 +53,7 @@ erDiagram
   storage_items ||--o{ storage_items : parent
 ```
 
-`ai_services` は MVP ではダミーサービスの設定レコードだけを置く任意テーブルです。秘密情報はDB・ブラウザーのいずれにも保存しません。
+`ai_services` は MVP ではダミーサービスの設定レコードだけを置く任意テーブルです。本アプリはローカル単一ユーザー専用のため、クラウドAIのAPIキーは `ai_services.api_key` としてローカルDBファイルに保存します（APIでは書き込み専用で、レスポンスには `hasSecret` のみ返却。ブラウザーには保存しません）。
 
 ## 4. テーブル案
 
@@ -199,7 +199,7 @@ MVPで prompt だけを受け付けるなら、この表は初回リリースで
 | model | TEXT | NULL可 |
 | enabled | INTEGER | boolean |
 | is_default | INTEGER | boolean |
-| secret_ref | TEXT | NULL可。secretそのものは禁止 |
+| api_key | TEXT | NULL可。クラウドAIのAPIキー（ローカルDBのみ。APIレスポンスには含めず `hasSecret` のみ返却） |
 
 初回は `dummy-audio` だけを seed し、UIにあるAIサービス設定の保存・health check APIは別スコープとして扱います。
 

@@ -53,7 +53,7 @@ erDiagram
   storage_items ||--o{ storage_items : parent
 ```
 
-`ai_services` is an optional table for the dummy service configuration. Never store secrets in the database or browser.
+`ai_services` is an optional table for the dummy service configuration. Because the app is local and single-user only, cloud AI API keys are stored in the local DB file as `ai_services.api_key` (write-only via the API; responses expose only `hasSecret`, and keys are never stored in the browser).
 
 ## 4. Proposed tables
 
@@ -199,7 +199,7 @@ The current Storage UI displays a folder/file hierarchy. Add this table in the f
 | `model` | TEXT | Nullable |
 | `enabled` | INTEGER | Boolean |
 | `is_default` | INTEGER | Boolean |
-| `secret_ref` | TEXT | Nullable reference to a secret; never store the secret itself |
+| `api_key` | TEXT | Nullable cloud AI API key (local DB only; never included in API responses, only `hasSecret`) |
 
 Seed only `dummy-audio` initially. Persistence of the AI service settings screen and its health-check API are separate scope.
 

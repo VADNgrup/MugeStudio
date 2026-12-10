@@ -324,7 +324,8 @@ export const studioApi = {
     model?: string;
     enabled?: boolean;
     isDefault?: boolean;
-    secretRef?: string | null;
+    /** Write-only. Stored in the backend DB; never returned in responses. */
+    apiKey?: string | null;
   }) =>
     requestData<AIService>(apiEndpoints.aiServices, {
       method: "POST",
@@ -332,7 +333,10 @@ export const studioApi = {
     }),
   updateAIService: (
     serviceId: string,
-    body: Partial<Pick<AIService, "name" | "provider" | "deployment" | "baseUrl" | "model" | "enabled" | "isDefault" | "secretRef">>,
+    body: Partial<Pick<AIService, "name" | "provider" | "deployment" | "baseUrl" | "model" | "enabled" | "isDefault">> & {
+      /** Write-only. Omit to keep the current key; "" or null clears it. */
+      apiKey?: string | null;
+    },
   ) =>
     requestData<AIService>(apiEndpoints.aiService(serviceId), {
       method: "PATCH",

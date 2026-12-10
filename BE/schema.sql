@@ -85,7 +85,9 @@ CREATE TABLE IF NOT EXISTS ai_services (
     connection_status TEXT NOT NULL DEFAULT 'unknown'
                       CHECK (connection_status IN ('unknown', 'online', 'offline')),
     last_checked_at   TEXT,
-    secret_ref        TEXT,
+    -- Cloud AI API key stored in the local DB file (local single-user app).
+    -- Write-only via API: never returned to the FE (only hasSecret: boolean).
+    api_key           TEXT,
     created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;

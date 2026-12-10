@@ -19,7 +19,8 @@ class ServiceRecord:
     is_default: bool
     connection_status: str
     last_checked_at: str | None
-    secret_ref: str | None
+    # Cloud API key loaded from the local DB. repr=False keeps it out of logs/tracebacks.
+    api_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

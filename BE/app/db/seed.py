@@ -79,12 +79,12 @@ def seed_database(
     bass_meta = inspect_wav_file(demo_dir / "deep-bass-loop.wav")
 
     with immediate_transaction(conn):
-        # 1. AI Services (dummy default + real local/cloud service definitions without secrets)
+        # 1. AI Services (dummy default + real local/cloud service definitions; no API keys in template)
         conn.executemany(
             """
             INSERT OR IGNORE INTO ai_services (
                 id, name, provider, deployment, base_url, model,
-                enabled, is_default, connection_status, secret_ref,
+                enabled, is_default, connection_status, api_key,
                 created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -127,7 +127,7 @@ def seed_database(
                     0,
                     0,
                     "unknown",
-                    "GEMINI_API_KEY",
+                    None,  # API key is entered via the AI Services UI and stored in the runtime DB only
                     "2026-11-24T08:00:00.000Z",
                     "2026-11-24T08:00:00.000Z",
                 ),

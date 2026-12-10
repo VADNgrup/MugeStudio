@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 
 from app.config import Settings, settings
-from app.db.client import apply_schema, get_connection
+from app.db.client import apply_schema, get_connection, migrate_schema
 from app.db.seed import seed_database
 
 
@@ -77,9 +77,12 @@ def ensure_runtime_storage(cfg: Settings | None = None) -> Path:
                 conn.close()
             return active.db_path
 
-    # Verify connection & enable WAL mode on runtime DB
+    # Verify connection, enable WAL mode, and migrate older runtime DBs in place
     conn = get_connection(active.db_path, enable_wal=True)
-    conn.close()
+    try:
+        migrate_schema(conn)
+    finally:
+        conn.close()
     return active.db_path
 
 

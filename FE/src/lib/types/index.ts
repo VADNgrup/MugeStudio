@@ -113,6 +113,6 @@ export type AIService = {
   isDefault: boolean;
   connection: "unknown" | "online" | "offline";
   lastCheckedAt?: string | null;
-  secretRef?: string | null;
+  /** True when an API key is stored in the backend DB. The raw key is never returned. */
   hasSecret?: boolean;
 };

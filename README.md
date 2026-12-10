@@ -19,7 +19,7 @@
 
 The application runs locally with two decoupled layers:
 - **Frontend (`FE/`)**: Built with **Next.js (App Router), React, and TypeScript**, providing the studio UI (Dashboard, Workspace, Generation, Multi-track Editor, Storage, AI Services Manager, Logs, and API Guide).
-- **Backend (`BE/`)**: Built with **Python (FastAPI) and SQLite (`sqlite3`)**, acting as a BFF/API server that stores service configurations (keeping cloud API keys strictly on the server), executes asynchronous generation jobs via a **Provider Adapter Layer**, persists metadata in SQLite, and streams local audio files with HTTP `Range` support.
+- **Backend (`BE/`)**: Built with **Python (FastAPI) and SQLite (`sqlite3`)**, acting as a BFF/API server that stores service configurations and cloud API keys in the local SQLite DB (keys are write-only and never returned to the browser), executes asynchronous generation jobs via a **Provider Adapter Layer**, persists metadata in SQLite, and streams local audio files with HTTP `Range` support.
 
 ```mermaid
 flowchart TB
@@ -52,7 +52,7 @@ flowchart TB
 
   Adapters -->|"Offline Demo"| Dummy["DummyProvider (Bundled WAV)"]
   Adapters -->|"Local GPU (:8001)"| Ace["AceStepProvider (ACE-Step 1.5)"]
-  Adapters -->|"Cloud API (.env GEMINI_API_KEY)"| Gemini["GeminiLyriaProvider (Google Gemini Lyria)"]
+  Adapters -->|"Cloud API (API key from SQLite DB)"| Gemini["GeminiLyriaProvider (Google Gemini Lyria)"]
 ```
 
 ---
@@ -127,7 +127,7 @@ flowchart LR
     S1["Configure endpoints & models (CRUD /api/ai-services)"]
     S2["Set default service & Enable/Disable"]
     S3["Server-side health checks (SSRF-protected)"]
-    S4["Store cloud API keys in BE/.env only"]
+    S4["Store cloud API keys in local SQLite DB (write-only, hasSecret only)"]
     S1 --> S2 --> S3 --> S4
   end
 

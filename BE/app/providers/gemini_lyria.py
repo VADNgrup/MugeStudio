@@ -34,35 +34,32 @@ def _extract_base64_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
 
 
 class GeminiLyriaProvider(MusicGenerationProvider):
-    """Cloud adapter for Google Gemini Lyria Interactions API (server-side API key only)."""
+    """Cloud adapter for Google Gemini Lyria Interactions API (API key stored in the local BE DB)."""
 
     provider_name = "gemini-lyria"
 
     def _get_api_key(self, service: ServiceRecord) -> str | None:
-        env_name = service.secret_ref or "GEMINI_API_KEY"
-        value = os.getenv(env_name, "").strip()
+        value = (service.api_key or "").strip()
         return value or None
 
     async def check_health(self, service: ServiceRecord) -> HealthCheckResult:
         api_key = self._get_api_key(service)
-        env_name = service.secret_ref or "GEMINI_API_KEY"
         if not api_key:
             return HealthCheckResult(
                 online=False,
                 latency_ms=None,
-                message=f"Server environment variable {env_name} is not set",
+                message="API key is not set. Enter it in the AI Services settings.",
             )
         return HealthCheckResult(
             online=True,
             latency_ms=1,
-            message=f"Gemini Lyria is configured via server env ({env_name})",
+            message="Gemini Lyria API key is configured",
         )
 
     async def generate(self, ctx: GenerationJobContext) -> GeneratedAudioResult:
         api_key = self._get_api_key(ctx.service)
         if not api_key:
-            env_name = ctx.service.secret_ref or "GEMINI_API_KEY"
-            raise RuntimeError(f"Server environment variable {env_name} is not configured")
+            raise RuntimeError("Gemini Lyria API key is not configured for this AI service")
 
         endpoint = (
             ctx.service.base_url

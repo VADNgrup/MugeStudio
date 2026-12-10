@@ -70,7 +70,7 @@ async def run_generation_job(cfg: Settings, generation_id: str) -> None:
             is_default=bool(svc_row["is_default"]),
             connection_status=svc_row["connection_status"],
             last_checked_at=svc_row["last_checked_at"],
-            secret_ref=svc_row["secret_ref"],
+            api_key=svc_row["api_key"],
         )
 
         with immediate_transaction(conn):
