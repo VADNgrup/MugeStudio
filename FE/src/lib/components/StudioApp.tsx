@@ -134,6 +134,29 @@ function clipDurationMs(clip: Pick<Clip, "duration" | "width">): number {
   return Math.max(100, timelinePercentToMs(clip.width));
 }
 
+const demoAssetIdByAudioPath: Record<string, string> = {
+  "/demo-audio/kyoto-piano-sketch.wav": "asset-demo-piano",
+  "/demo-audio/warm-drum-loop.wav": "asset-demo-drum",
+  "/demo-audio/deep-bass-loop.wav": "asset-demo-bass",
+};
+
+function extractAssetIdFromAudioUrl(audioUrl?: string): string | undefined {
+  if (!audioUrl) return undefined;
+  const trimmed = audioUrl.trim();
+  const apiMatch = trimmed.match(/\/api\/storage\/files\/([^/?#]+)\/content/i);
+  if (apiMatch?.[1]) {
+    try {
+      return decodeURIComponent(apiMatch[1]);
+    } catch {
+      return apiMatch[1];
+    }
+  }
+  for (const [path, assetId] of Object.entries(demoAssetIdByAudioPath)) {
+    if (trimmed.endsWith(path)) return assetId;
+  }
+  return undefined;
+}
+
 function mapBackendClipToClip(record: BackendClipRecord, existing?: Clip): Clip {
   const durationMs = Math.max(100, record.durationMs);
   const start = msToTimelinePercent(record.startMs);
@@ -152,6 +175,7 @@ function mapBackendClipToClip(record: BackendClipRecord, existing?: Clip): Clip 
     fadeIn: record.fadeInMs > 0,
     fadeOut: record.fadeOutMs > 0,
     audioUrl,
+    assetId: record.assetId || existing?.assetId,
     ...(existing?.generation ? { generation: existing.generation } : {}),
   };
 }
@@ -758,9 +782,12 @@ export default function StudioApp() {
   }
 
   async function handleAddClip(clip: Clip) {
+    const resolvedAssetId = clip.assetId ?? clip.generation?.assetId ?? extractAssetIdFromAudioUrl(clip.audioUrl);
     try {
       const created = await studioApi.createClip(currentProject.id, {
         trackId: clip.trackId,
+        ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+        ...(clip.fileId ? { fileId: clip.fileId } : {}),
         name: clip.name,
         startMs: timelinePercentToMs(clip.start),
         durationMs: clipDurationMs(clip),
@@ -928,7 +955,7 @@ export default function StudioApp() {
     }
   }
 
-  async function handleImportSound(sound: string) {
+  async function handleImportSound(sound: string, uploadedFile?: File) {
     let track = tracks[tracks.length - 1];
     if (!track) {
       const createdTrack = await ensureBackendTrack(currentProject.id, "Track 1");
@@ -941,8 +968,30 @@ export default function StudioApp() {
     const width = Math.max(3, Math.min(100, (durationSeconds / timelineDurationSeconds) * 100));
     const start = findAvailableClipStart(4, width, clips.filter((clip) => clip.trackId === track.id), "", true) ?? 0;
     try {
+      let uploadedItem: StorageItem | null = null;
+      if (uploadedFile) {
+        uploadedItem = await studioApi.uploadStorageFile(uploadedFile, {
+          color: track.color,
+          projectId: currentProject.id,
+        });
+        if (!mountedRef.current) return;
+        const normalizedUpload: StorageItem = {
+          ...uploadedItem,
+          audioUrl: resolveMediaUrl(uploadedItem.audioUrl) ?? uploadedItem.audioUrl,
+        };
+        setStorageItems((current) => [
+          ...current.filter((item) => item.id !== normalizedUpload.id),
+          normalizedUpload,
+        ]);
+      }
+      const resolvedFileId = uploadedItem?.id ?? librarySound?.fileId;
+      const resolvedAssetId = uploadedItem
+        ? extractAssetIdFromAudioUrl(uploadedItem.audioUrl)
+        : (librarySound?.assetId ?? extractAssetIdFromAudioUrl(librarySound ? soundAudioUrl(librarySound) : undefined));
       const created = await studioApi.createClip(currentProject.id, {
         trackId: track.id,
+        ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+        ...(resolvedFileId ? { fileId: resolvedFileId } : {}),
         name: sound,
         startMs: timelinePercentToMs(start),
         durationMs: Math.max(100, Math.round(durationSeconds * 1000)),
@@ -957,7 +1006,16 @@ export default function StudioApp() {
       setSelectedClip(mapped.id);
       addLog("Sound imported", `Added “${sound}” to the arrangement`, "import");
       if (!sounds.some((item) => item.name === sound)) {
-        setSounds((current) => [{ name: sound, type: "Imported", duration, size: "353 KB", color: track.color, audioUrl: mapped.audioUrl }, ...current]);
+        setSounds((current) => [{
+          name: sound,
+          type: "Imported",
+          duration: mapped.duration,
+          size: uploadedFile ? formatStorageSize(uploadedFile.size) : "353 KB",
+          color: track.color,
+          audioUrl: mapped.audioUrl,
+          assetId: created.assetId,
+          ...(uploadedItem ? { fileId: uploadedItem.id } : {}),
+        }, ...current]);
       }
       setView("editor");
       setModal(null);
@@ -1378,7 +1436,7 @@ export default function StudioApp() {
         {view === "dashboard" && <DashboardView projects={projectList} logs={logs} setView={setView} openProject={(id) => router.push(`/workspace/${id}/metadata`)} onCreate={() => setModal("project")} showToast={showToast} />}
       </section>
 
-      {modal && <Modal type={modal} sounds={sounds} projects={projectList} onClose={() => setModal(null)} onImport={(sound) => { void handleImportSound(sound); }} onCreate={(name) => { void createProject(name); }} />}
+      {modal && <Modal type={modal} sounds={sounds} projects={projectList} onClose={() => setModal(null)} onImport={(sound, file) => { void handleImportSound(sound, file); }} onCreate={(name) => { void createProject(name); }} />}
       {toast && <div className="toast"><span className="toast-check"><Check size={14} /></span>{toast}</div>}
     </main>
   );
@@ -1632,7 +1690,8 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
     const start = findAvailableClipStart(desiredStart, width, clips.filter((clip) => clip.trackId === trackId), "", snap);
     if (start === null) { showToast("No free position on this track / トラックに空きがありません"); return; }
     const id = `clip-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}`;
-    addClip({ id, name: sound.name, trackId, start, width, color: track.color, duration: sound.duration, audioUrl });
+    const assetId = sound.assetId ?? extractAssetIdFromAudioUrl(audioUrl);
+    addClip({ id, name: sound.name, trackId, start, width, color: track.color, duration: sound.duration, audioUrl, ...(assetId ? { assetId } : {}), ...(sound.fileId ? { fileId: sound.fileId } : {}) });
     setSelectedClip(id);
     showToast(`Added ${sound.name} to ${track.name} / ${track.name} に追加しました`);
   };
@@ -2349,11 +2408,11 @@ function ActivityRow({ icon, color, title, detail, time }: { icon: React.ReactNo
   return <div className="activity-row"><span className={`activity-icon ${color}`}>{icon}</span><span className="activity-copy"><strong>{title}</strong><small>{detail}</small></span><span className="activity-time">{time}</span></div>;
 }
 
-function Modal({ type, sounds, projects, onClose, onImport, onCreate }: { type: "import" | "project"; sounds: typeof storedSounds; projects: Project[]; onClose: () => void; onImport: (sound: string) => void; onCreate: (name: string) => void }) {
+function Modal({ type, sounds, projects, onClose, onImport, onCreate }: { type: "import" | "project"; sounds: typeof storedSounds; projects: Project[]; onClose: () => void; onImport: (sound: string, file?: File) => void; onCreate: (name: string) => void }) {
   const [name, setName] = useState("");
   const [source, setSource] = useState<"sounds" | "projects">("sounds");
-  const [projectName, setProjectName] = useState(projects[0].name);
+  const [projectName, setProjectName] = useState(projects[0]?.name ?? "");
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><div className="modal-card"><div className="modal-heading"><div><span className="modal-icon">{type === "import" ? <Folder size={17} /> : <Music2 size={17} />}</span><span><strong>{type === "import" ? "Bring in a sound" : "Start a new project"}</strong><small>{type === "import" ? "Choose a sound from your workspace library." : "Every great song starts somewhere."}</small></span></div><button onClick={onClose} aria-label="Close dialog"><X size={18} /></button></div>
-    {type === "import" ? <><div className="import-source-tabs"><button className={source === "sounds" ? "active" : ""} onClick={() => setSource("sounds")}><Library size={13} /> My library</button><button className={source === "projects" ? "active" : ""} onClick={() => setSource("projects")}><Folder size={13} /> Other projects</button></div>{source === "sounds" ? <><div className="modal-search"><Search size={15} /><input placeholder="Search your sounds..." /></div><div className="modal-sound-list">{sounds.slice(0, 4).map((sound) => <button key={sound.name} onClick={() => onImport(sound.name)}><span className={`modal-sound-icon ${sound.color}`}><AudioLines size={15} /></span><span><strong>{sound.name}</strong><small>{sound.type} · {sound.duration}</small></span><Plus size={16} /></button>)}</div></> : <div className="modal-sound-list project-import-list">{projects.map((project) => <button key={project.name} className={projectName === project.name ? "selected" : ""} onClick={() => setProjectName(project.name)}><span className={`project-dot ${project.color}`} /><span><strong>{project.name}</strong><small>{project.tracks} tracks · {project.mood}</small></span>{projectName === project.name && <Check size={15} />}</button>)}</div>}<div className="modal-footer"><span>{source === "projects" ? `Import sounds from ${projectName}` : "Have an audio file?"}</span><input id="audio-file-input" type="file" accept=".wav,.mp3,.m4a,audio/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(file.name); }} /><label htmlFor="audio-file-input" className="upload-file-label"><Upload size={14} /> Upload audio</label></div>{source === "projects" && <button className="import-project-cta" onClick={() => onImport(`${projectName} · project sound`)}><Plus size={14} /> Add selected project sounds</button>}</> : <><label className="new-project-label">PROJECT NAME<input autoFocus value={name} onChange={(event) => setName(event.target.value)} placeholder="Something wonderful..." /></label><div className="project-template"><span className="template-icon"><Music2 size={17} /></span><span><strong>Start from scratch</strong><small>A blank canvas for your next idea</small></span><Check size={15} /></div><div className="modal-actions"><button onClick={onClose}>Cancel</button><button className="button button-primary" onClick={() => onCreate(name.trim() || "Untitled project")}>Create project <ChevronRight size={15} /></button></div></>}
+    {type === "import" ? <><div className="import-source-tabs"><button className={source === "sounds" ? "active" : ""} onClick={() => setSource("sounds")}><Library size={13} /> My library</button><button className={source === "projects" ? "active" : ""} onClick={() => setSource("projects")}><Folder size={13} /> Other projects</button></div>{source === "sounds" ? <><div className="modal-search"><Search size={15} /><input placeholder="Search your sounds..." /></div><div className="modal-sound-list">{sounds.slice(0, 4).map((sound) => <button key={sound.name} onClick={() => onImport(sound.name)}><span className={`modal-sound-icon ${sound.color}`}><AudioLines size={15} /></span><span><strong>{sound.name}</strong><small>{sound.type} · {sound.duration}</small></span><Plus size={16} /></button>)}</div></> : <div className="modal-sound-list project-import-list">{projects.map((project) => <button key={project.name} className={projectName === project.name ? "selected" : ""} onClick={() => setProjectName(project.name)}><span className={`project-dot ${project.color}`} /><span><strong>{project.name}</strong><small>{project.tracks} tracks · {project.mood}</small></span>{projectName === project.name && <Check size={15} />}</button>)}</div>}<div className="modal-footer"><span>{source === "projects" ? `Import sounds from ${projectName}` : "Have an audio file?"}</span><input id="audio-file-input" type="file" accept=".wav,.mp3,.m4a,audio/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(file.name, file); }} /><label htmlFor="audio-file-input" className="upload-file-label"><Upload size={14} /> Upload audio</label></div>{source === "projects" && <button className="import-project-cta" onClick={() => onImport(`${projectName} · project sound`)}><Plus size={14} /> Add selected project sounds</button>}</> : <><label className="new-project-label">PROJECT NAME<input autoFocus value={name} onChange={(event) => setName(event.target.value)} placeholder="Something wonderful..." /></label><div className="project-template"><span className="template-icon"><Music2 size={17} /></span><span><strong>Start from scratch</strong><small>A blank canvas for your next idea</small></span><Check size={15} /></div><div className="modal-actions"><button onClick={onClose}>Cancel</button><button className="button button-primary" onClick={() => onCreate(name.trim() || "Untitled project")}>Create project <ChevronRight size={15} /></button></div></>}
   </div></div>;
 }

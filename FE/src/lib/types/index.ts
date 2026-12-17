@@ -15,6 +15,7 @@ export type GenerationStatus = "queued" | "running" | "succeeded" | "failed" | "
 
 export type ClipGeneration = {
   generationId?: string;
+  assetId?: string;
   status: GenerationStatus;
   serviceId: string;
   settings: GenerationSettings;
@@ -38,6 +39,8 @@ export type Clip = {
   fadeIn?: boolean;
   fadeOut?: boolean;
   audioUrl?: string;
+  assetId?: string;
+  fileId?: string;
   generation?: ClipGeneration;
 };
 
@@ -75,6 +78,8 @@ export type StoredSound = {
   size: string;
   color: SoundColor;
   audioUrl?: string;
+  assetId?: string;
+  fileId?: string;
 };
 
 export type StorageItem = {

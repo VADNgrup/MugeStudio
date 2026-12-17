@@ -25,9 +25,9 @@ export const initialProjects: Project[] = [
 ];
 
 export const storedSounds: StoredSound[] = [
-  { name: "Drum loop · warm", type: "Drum loop", duration: "0:08", size: "353 KB", color: "green", audioUrl: "/demo-audio/warm-drum-loop.wav" },
-  { name: "Melody piano v1", type: "Melody", duration: "0:08", size: "353 KB", color: "blue", audioUrl: "/demo-audio/kyoto-piano-sketch.wav" },
-  { name: "Bass line · deep", type: "Bass", duration: "0:08", size: "353 KB", color: "purple", audioUrl: "/demo-audio/deep-bass-loop.wav" },
+  { name: "Drum loop · warm", type: "Drum loop", duration: "0:08", size: "353 KB", color: "green", audioUrl: "/demo-audio/warm-drum-loop.wav", assetId: "asset-demo-drum" },
+  { name: "Melody piano v1", type: "Melody", duration: "0:08", size: "353 KB", color: "blue", audioUrl: "/demo-audio/kyoto-piano-sketch.wav", assetId: "asset-demo-piano" },
+  { name: "Bass line · deep", type: "Bass", duration: "0:08", size: "353 KB", color: "purple", audioUrl: "/demo-audio/deep-bass-loop.wav", assetId: "asset-demo-bass" },
 ];
 
 export const initialStorageItems: StorageItem[] = [
