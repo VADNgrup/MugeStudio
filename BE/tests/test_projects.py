@@ -42,9 +42,17 @@ def test_create_project_defaults_slug_storage_and_log(tmp_path: Path) -> None:
         assert project["owner"] == "Local user"
         assert project["color"] == "project-lilac"
         assert project["icon"] == "✳"
-        assert project["tracks"] == 0
+        assert project["tracks"] == 1
         assert project["createdAt"]
         assert project["updatedAt"]
+
+        # Default initial track is created so Editor Import / Generation never 404
+        tracks_res = client.get("/api/projects/lo-fi-sunrise/tracks")
+        assert tracks_res.status_code == 200
+        tracks_data = tracks_res.json()["data"]
+        assert len(tracks_data) == 1
+        assert tracks_data[0]["name"] == "Track 1"
+        assert tracks_data[0]["kind"] == "audio"
 
         # Fetch created project
         fetched = client.get("/api/projects/lo-fi-sunrise")

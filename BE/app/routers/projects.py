@@ -189,6 +189,17 @@ async def create_project(body: CreateProjectRequest, request: Request):
                 (folder_id, project_id, body.name, now, now),
             )
 
+            default_track_id = f"track-{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO tracks (
+                    id, project_id, name, kind, color, sort_order,
+                    volume, muted, solo, created_at
+                ) VALUES (?, ?, 'Track 1', 'audio', 'blue', 0, 80, 0, 0, ?)
+                """,
+                (default_track_id, project_id, now),
+            )
+
             log_id = f"log-{uuid.uuid4().hex[:10]}"
             conn.execute(
                 """

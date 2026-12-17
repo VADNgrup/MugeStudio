@@ -881,8 +881,60 @@ export default function StudioApp() {
     }
   }
 
+  async function ensureBackendTrack(projectId: string, preferredName?: string): Promise<Track | null> {
+    const nextNumber = tracksRef.current.length + 1;
+    const name = preferredName ?? `New audio track ${nextNumber}`;
+    const color = colorNames[tracksRef.current.length % colorNames.length];
+    try {
+      const created = await studioApi.createTrack(projectId, {
+        name,
+        kind: "audio",
+        color,
+        volume: 80,
+        muted: false,
+        solo: false,
+      });
+      if (!mountedRef.current) return null;
+      const normalized: Track = {
+        id: created.id,
+        name: created.name,
+        kind: created.kind,
+        color: normalizeSoundColor(created.color),
+        volume: created.volume,
+        muted: created.muted,
+        solo: created.solo,
+      };
+      setTracks((current) => [...current.filter((item) => item.id !== normalized.id), normalized]);
+      setProjectList((current) => current.map((project) => project.id === projectId ? { ...project, tracks: Math.max(project.tracks, tracksRef.current.length + 1) } : project));
+      return normalized;
+    } catch (err) {
+      if (!mountedRef.current) return null;
+      if (err instanceof ApiClientError) {
+        showToast(err.message);
+        return null;
+      }
+      const localTrack: Track = {
+        id: `track-${Date.now()}`,
+        name,
+        kind: "audio",
+        color,
+        volume: 80,
+        muted: false,
+        solo: false,
+      };
+      setTracks((current) => [...current, localTrack]);
+      setProjectList((current) => current.map((project) => project.id === projectId ? { ...project, tracks: tracksRef.current.length + 1 } : project));
+      return localTrack;
+    }
+  }
+
   async function handleImportSound(sound: string) {
-    const track = tracks[tracks.length - 1] ?? initialTracks[0];
+    let track = tracks[tracks.length - 1];
+    if (!track) {
+      const createdTrack = await ensureBackendTrack(currentProject.id, "Track 1");
+      if (!createdTrack) return;
+      track = createdTrack;
+    }
     const librarySound = sounds.find((item) => item.name === sound);
     const duration = librarySound?.duration ?? "0:08";
     const durationSeconds = parseClipDuration(duration) || 8;
@@ -974,9 +1026,9 @@ export default function StudioApp() {
     const id = `clip-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}`;
     let track = tracks.find((candidate) => findAvailableClipStart(0, 17, clips.filter((item) => item.trackId === candidate.id), "", snap) !== null);
     if (!track) {
-      track = { id: `track-${Date.now()}`, name: `New audio track ${tracks.length + 1}`, kind: "audio", color: colorNames[tracks.length % colorNames.length], volume: 80, muted: false, solo: false };
-      setTracks((current) => [...current, track!]);
-      setProjectList((current) => current.map((project) => project.id === currentProject.id ? { ...project, tracks: tracks.length + 1 } : project));
+      const createdTrack = await ensureBackendTrack(currentProject.id, `New audio track ${tracks.length + 1}`);
+      if (!createdTrack) return;
+      track = createdTrack;
     }
     const start = findAvailableClipStart(0, 17, clips.filter((item) => item.trackId === track.id), "", snap) ?? 0;
     const createdAt = new Date().toISOString();
