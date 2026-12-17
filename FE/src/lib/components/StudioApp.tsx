@@ -62,6 +62,7 @@ export { canonicalAudioAssetKey, canonicalizeAudioUrl };
 
 type View = "editor" | "generate" | "storage" | "dashboard" | "workspace" | "metadata" | "logs" | "api-guide" | "ai-services";
 type GenerateMode = "prompt" | "reference" | "hum";
+type PatchCommitOptions = { debounceMs?: number; localOnly?: boolean };
 
 const waveform = [28, 54, 35, 75, 43, 88, 59, 35, 68, 96, 48, 72, 30, 55, 81, 43, 65, 92, 40, 60, 33, 73, 52, 86, 38, 63, 45, 80, 57, 34, 69, 94, 46, 74, 39, 61];
 const colorNames = ["blue", "green", "purple", "amber", "pink"] as const;
@@ -544,17 +545,25 @@ export default function StudioApp() {
   const mountedRef = useRef(true);
   const pollControllersRef = useRef<Map<string, AbortController>>(new Map());
   const fallbackTimersRef = useRef<Map<string, number>>(new Map());
+  const trackPatchTimersRef = useRef<Map<string, number>>(new Map());
+  const clipPatchTimersRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
     const controllers = pollControllersRef.current;
     const timers = fallbackTimersRef.current;
+    const trackTimers = trackPatchTimersRef.current;
+    const clipTimers = clipPatchTimersRef.current;
     return () => {
       mountedRef.current = false;
       controllers.forEach((controller) => controller.abort());
       controllers.clear();
       timers.forEach((timerId) => window.clearTimeout(timerId));
       timers.clear();
+      trackTimers.forEach((timerId) => window.clearTimeout(timerId));
+      trackTimers.clear();
+      clipTimers.forEach((timerId) => window.clearTimeout(timerId));
+      clipTimers.clear();
     };
   }, []);
 
@@ -751,9 +760,7 @@ export default function StudioApp() {
     }
   }
 
-  async function handleUpdateTrack(id: string, patch: Partial<Track>) {
-    const previousTrack = tracksRef.current.find((track) => track.id === id);
-    setTracks((current) => current.map((track) => track.id === id ? { ...track, ...patch } : track));
+  async function commitTrackPatch(id: string, patch: Partial<Track>, previousTrack: Track | undefined) {
     const payload: Partial<Pick<Track, "name" | "kind" | "color" | "volume" | "muted" | "solo">> = {
       ...(patch.name !== undefined ? { name: patch.name } : {}),
       ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
@@ -788,6 +795,26 @@ export default function StudioApp() {
     }
   }
 
+  async function handleUpdateTrack(id: string, patch: Partial<Track>, options?: PatchCommitOptions) {
+    const previousTrack = tracksRef.current.find((track) => track.id === id);
+    setTracks((current) => current.map((track) => track.id === id ? { ...track, ...patch } : track));
+    if (options?.localOnly) return;
+    const existingTimer = trackPatchTimersRef.current.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      trackPatchTimersRef.current.delete(id);
+    }
+    if (options?.debounceMs && options.debounceMs > 0) {
+      const timerId = window.setTimeout(() => {
+        trackPatchTimersRef.current.delete(id);
+        void commitTrackPatch(id, patch, previousTrack);
+      }, options.debounceMs);
+      trackPatchTimersRef.current.set(id, timerId);
+      return;
+    }
+    await commitTrackPatch(id, patch, previousTrack);
+  }
+
   async function handleAddClip(clip: Clip) {
     const resolvedAssetId = clip.assetId ?? clip.generation?.assetId ?? extractAssetIdFromAudioUrl(clip.audioUrl);
     try {
@@ -819,9 +846,7 @@ export default function StudioApp() {
     }
   }
 
-  async function handleUpdateClip(id: string, patch: Partial<Clip>) {
-    const previousClip = clipsRef.current.find((clip) => clip.id === id);
-    setClips((current) => current.map((clip) => clip.id === id ? { ...clip, ...patch } : clip));
+  async function commitClipPatch(id: string, patch: Partial<Clip>, previousClip: Clip | undefined) {
     const payload: {
       trackId?: string;
       name?: string;
@@ -894,6 +919,26 @@ export default function StudioApp() {
       }
       // Backend unreachable (network error): keep optimistic local update
     }
+  }
+
+  async function handleUpdateClip(id: string, patch: Partial<Clip>, options?: PatchCommitOptions) {
+    const previousClip = clipsRef.current.find((clip) => clip.id === id);
+    setClips((current) => current.map((clip) => clip.id === id ? { ...clip, ...patch } : clip));
+    if (options?.localOnly) return;
+    const existingTimer = clipPatchTimersRef.current.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      clipPatchTimersRef.current.delete(id);
+    }
+    if (options?.debounceMs && options.debounceMs > 0) {
+      const timerId = window.setTimeout(() => {
+        clipPatchTimersRef.current.delete(id);
+        void commitClipPatch(id, patch, previousClip);
+      }, options.debounceMs);
+      clipPatchTimersRef.current.set(id, timerId);
+      return;
+    }
+    await commitClipPatch(id, patch, previousClip);
   }
 
   async function duplicateClip() {
@@ -1523,8 +1568,8 @@ export default function StudioApp() {
           onGenerate={() => setView("generate")} onAddTrack={() => { void addTrack(); }} onDuplicate={() => { void duplicateClip(); }}
           onDelete={() => { void deleteSelectedClip(); }}
           onImport={() => setModal("import")} onExport={() => { void handleExportMix(); }} showToast={showToast}
-          updateTrack={(id, patch) => { void handleUpdateTrack(id, patch); }}
-          updateClip={(id, patch) => { void handleUpdateClip(id, patch); }}
+          updateTrack={(id, patch, options) => { void handleUpdateTrack(id, patch, options); }}
+          updateClip={(id, patch, options) => { void handleUpdateClip(id, patch, options); }}
           addClip={(clip) => { void handleAddClip(clip); }} />}
         {view === "generate" && <GenerateView projectId={currentProject.id} mode={generateMode} setMode={setGenerateMode} prompt={prompt} setPrompt={setPrompt}
           services={aiServices} selectedServiceId={activeService?.id ?? ""} onSelectService={setSelectedServiceId} clips={clips} generating={generating}
@@ -1586,7 +1631,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
   projectName: string; tracks: Track[]; clips: Clip[]; sounds: StoredSound[]; selectedClip: string; setSelectedClip: (id: string) => void; playing: boolean; setPlaying: (value: boolean) => void;
   bpm: number; setBpm: (value: number) => void; snap: boolean; setSnap: (value: boolean) => void; onGenerate: () => void; onAddTrack: () => void;
   onDuplicate: () => void; onDelete: () => void; onImport: () => void; onExport: () => void; showToast: (message: string) => void;
-  updateTrack: (id: string, patch: Partial<Track>) => void; updateClip: (id: string, patch: Partial<Clip>) => void; addClip: (clip: Clip) => void;
+  updateTrack: (id: string, patch: Partial<Track>, options?: PatchCommitOptions) => void; updateClip: (id: string, patch: Partial<Clip>, options?: PatchCommitOptions) => void; addClip: (clip: Clip) => void;
 }) {
   const selected = clips.find((clip) => clip.id === selectedClip);
   const [playheadPercent, setPlayheadPercent] = useState(0);
@@ -1795,12 +1840,19 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
   };
   useEffect(() => {
     if (!trimmingClip) return;
+    let latestTrim: { width: number; duration: string } | null = null;
     const move = (event: PointerEvent) => {
       const delta = ((event.clientX - trimmingClip.startX) / trimmingClip.laneWidth) * 100;
       const width = Math.max(3, Math.min(trimmingClip.initialWidth, Math.round((trimmingClip.initialWidth + delta) * 10) / 10));
-      updateClipRef.current(trimmingClip.id, { width, duration: formatClipDuration(trimmingClip.initialDuration * width / trimmingClip.initialWidth) });
+      latestTrim = { width, duration: formatClipDuration(trimmingClip.initialDuration * width / trimmingClip.initialWidth) };
+      updateClipRef.current(trimmingClip.id, latestTrim, { localOnly: true });
     };
-    const finish = () => setTrimmingClip(null);
+    const finish = () => {
+      if (latestTrim) {
+        updateClipRef.current(trimmingClip.id, latestTrim);
+      }
+      setTrimmingClip(null);
+    };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", finish, { once: true });
     window.addEventListener("pointercancel", finish, { once: true });
@@ -1850,7 +1902,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
         <div className="timeline-scroll" ref={timelineScrollRef}>
           <div className="track-list">
             {tracks.map((track) => <div className="track-row" key={track.id}>
-              <div className="track-info"><div className={`track-art ${track.color}`}>{track.kind === "audio" ? <Mic2 size={15} /> : <Music2 size={16} />}</div><div className="track-name-group"><strong title={track.name}>{track.name}</strong><small>{track.kind === "audio" ? "Audio track" : "AI instrument"}</small></div><button className={`track-toggle ${track.muted ? "selected" : ""}`} onClick={() => updateTrack(track.id, { muted: !track.muted })}>M</button><button className={`track-toggle solo-toggle ${track.solo ? "selected" : ""}`} onClick={() => updateTrack(track.id, { solo: !track.solo })}>S</button><div className="track-volume"><Volume2 size={13} /><input aria-label={`${track.name} volume`} type="range" min="0" max="100" value={track.volume} onChange={(event) => updateTrack(track.id, { volume: Number(event.target.value) })} style={{ "--range-progress": `${track.volume}%` } as React.CSSProperties} /></div><button className="track-menu" onClick={() => { const name = window.prompt("Track name / トラック名", track.name); if (name?.trim()) updateTrack(track.id, { name: name.trim() }); }} aria-label={`Rename ${track.name} / トラック名を変更`} title="Rename track / トラック名を変更"><Pencil size={13} /></button></div>
+              <div className="track-info"><div className={`track-art ${track.color}`}>{track.kind === "audio" ? <Mic2 size={15} /> : <Music2 size={16} />}</div><div className="track-name-group"><strong title={track.name}>{track.name}</strong><small>{track.kind === "audio" ? "Audio track" : "AI instrument"}</small></div><button className={`track-toggle ${track.muted ? "selected" : ""}`} onClick={() => updateTrack(track.id, { muted: !track.muted })}>M</button><button className={`track-toggle solo-toggle ${track.solo ? "selected" : ""}`} onClick={() => updateTrack(track.id, { solo: !track.solo })}>S</button><div className="track-volume"><Volume2 size={13} /><input aria-label={`${track.name} volume`} type="range" min="0" max="100" value={track.volume} onChange={(event) => updateTrack(track.id, { volume: Number(event.target.value) }, { debounceMs: 250 })} style={{ "--range-progress": `${track.volume}%` } as React.CSSProperties} /></div><button className="track-menu" onClick={() => { const name = window.prompt("Track name / トラック名", track.name); if (name?.trim()) updateTrack(track.id, { name: name.trim() }); }} aria-label={`Rename ${track.name} / トラック名を変更`} title="Rename track / トラック名を変更"><Pencil size={13} /></button></div>
               <div className="track-lane" onClick={(event) => { if (event.target === event.currentTarget) { setSelectedClip(""); seekToClientX(event.clientX); } }} onDragEnter={(event) => { event.preventDefault(); event.currentTarget.classList.add("drop-target"); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.classList.remove("drop-target"); }} onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = event.dataTransfer.types.includes("application/x-muge-sound") ? "copy" : "move"; }} onDrop={(event) => {
                 event.preventDefault();
                 event.currentTarget.classList.remove("drop-target");
@@ -1880,7 +1932,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
           </div>
           <div className="playhead" role="slider" tabIndex={0} aria-label="Playback position / 再生位置" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(playheadPercent)} title="Drag to seek / ドラッグしてシーク" style={{ left: `${playheadX}px` }} onPointerDown={beginPlayheadDrag} onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); const next = Math.max(0, Math.min(100, playheadPercent + (event.key === "ArrowRight" ? 1 : -1))); setPlayheadPercent(next); setSeekRevision((revision) => revision + 1); } }} />
         </div>
-        <div className="editor-footer"><div className="selection-info">{selected ? <><span className={`selection-dot ${selected.color}`} /><strong>{selected.name}</strong><span>·</span><span>{selected.duration}</span><code title={`Clip ID: ${selected.id}`}>{selected.generation?.fileName ?? selected.audioUrl?.split("/").pop()}</code></> : <span>Select a clip to edit / クリップを選択</span>}</div>{selected && <div className="clip-position-control"><span>POSITION / 位置</span><button title="Move clip left / 左へ移動" onClick={() => moveSelectedClip(selected.start - (snap ? 5 : 1))}>−</button><input aria-label="Clip position percent / 位置" type="number" min="0" max={Math.max(0, 100 - selected.width)} value={Math.round(selected.start)} onChange={(event) => moveSelectedClip(Number(event.target.value) || 0)} /><small>%</small><button title="Move clip right / 右へ移動" onClick={() => moveSelectedClip(selected.start + (snap ? 5 : 1))}>+</button></div>}{selected && <div className="clip-trim-control"><span>TRIM / 長さ</span><button title="Shorten by one second / 1 秒短くする" disabled={selected.width <= 3} onClick={() => trimSelectedClip(parseClipDuration(selected.duration) - 1)}>−</button><input aria-label="Clip duration seconds / クリップの長さ（秒）" type="number" min={(parseClipDuration(selected.duration) * 3 / selected.width).toFixed(1)} max={parseClipDuration(selected.duration)} step="0.5" value={parseClipDuration(selected.duration).toFixed(1)} onChange={(event) => trimSelectedClip(Number(event.target.value))} /><small>SEC / 秒</small></div>}<div className="clip-actions"><button onClick={onDuplicate} disabled={!selected}><Copy size={14} /> Duplicate / 複製</button><button onClick={onDelete} disabled={!selected}><X size={14} /> Remove / 削除</button><span className="footer-divider" /><span className="clip-volume-control"><Volume2 size={13} /><input aria-label="Clip volume" type="range" min="0" max="100" value={selected?.volume ?? 80} disabled={!selected} onChange={(event) => selected && updateClip(selected.id, { volume: Number(event.target.value) })} style={{ "--range-progress": `${selected?.volume ?? 80}%` } as React.CSSProperties} /></span><button className={selected?.fadeIn ? "effect-active" : ""} onClick={() => selected && updateClip(selected.id, { fadeIn: !selected.fadeIn })} disabled={!selected}>↗ Fade in / フェードイン</button><button className={selected?.fadeOut ? "effect-active" : ""} onClick={() => selected && updateClip(selected.id, { fadeOut: !selected.fadeOut })} disabled={!selected}>↘ Fade out / フェードアウト</button></div><div className="footer-hint"><span className="keyboard-key">⌘</span><span>+</span><span className="keyboard-key">K</span><span> Shortcuts</span></div></div>
+        <div className="editor-footer"><div className="selection-info">{selected ? <><span className={`selection-dot ${selected.color}`} /><strong>{selected.name}</strong><span>·</span><span>{selected.duration}</span><code title={`Clip ID: ${selected.id}`}>{selected.generation?.fileName ?? selected.audioUrl?.split("/").pop()}</code></> : <span>Select a clip to edit / クリップを選択</span>}</div>{selected && <div className="clip-position-control"><span>POSITION / 位置</span><button title="Move clip left / 左へ移動" onClick={() => moveSelectedClip(selected.start - (snap ? 5 : 1))}>−</button><input aria-label="Clip position percent / 位置" type="number" min="0" max={Math.max(0, 100 - selected.width)} value={Math.round(selected.start)} onChange={(event) => moveSelectedClip(Number(event.target.value) || 0)} /><small>%</small><button title="Move clip right / 右へ移動" onClick={() => moveSelectedClip(selected.start + (snap ? 5 : 1))}>+</button></div>}{selected && <div className="clip-trim-control"><span>TRIM / 長さ</span><button title="Shorten by one second / 1 秒短くする" disabled={selected.width <= 3} onClick={() => trimSelectedClip(parseClipDuration(selected.duration) - 1)}>−</button><input aria-label="Clip duration seconds / クリップの長さ（秒）" type="number" min={(parseClipDuration(selected.duration) * 3 / selected.width).toFixed(1)} max={parseClipDuration(selected.duration)} step="0.5" value={parseClipDuration(selected.duration).toFixed(1)} onChange={(event) => trimSelectedClip(Number(event.target.value))} /><small>SEC / 秒</small></div>}<div className="clip-actions"><button onClick={onDuplicate} disabled={!selected}><Copy size={14} /> Duplicate / 複製</button><button onClick={onDelete} disabled={!selected}><X size={14} /> Remove / 削除</button><span className="footer-divider" /><span className="clip-volume-control"><Volume2 size={13} /><input aria-label="Clip volume" type="range" min="0" max="100" value={selected?.volume ?? 80} disabled={!selected} onChange={(event) => selected && updateClip(selected.id, { volume: Number(event.target.value) }, { debounceMs: 250 })} style={{ "--range-progress": `${selected?.volume ?? 80}%` } as React.CSSProperties} /></span><button className={selected?.fadeIn ? "effect-active" : ""} onClick={() => selected && updateClip(selected.id, { fadeIn: !selected.fadeIn })} disabled={!selected}>↗ Fade in / フェードイン</button><button className={selected?.fadeOut ? "effect-active" : ""} onClick={() => selected && updateClip(selected.id, { fadeOut: !selected.fadeOut })} disabled={!selected}>↘ Fade out / フェードアウト</button></div><div className="footer-hint"><span className="keyboard-key">⌘</span><span>+</span><span className="keyboard-key">K</span><span> Shortcuts</span></div></div>
       </section>
     </div>
     <div className="studio-bottom"><span><span className="green-status" /> AUTOSAVED JUST NOW</span><span>4 bars <span className="bottom-separator">·</span> C minor <span className="bottom-separator">·</span> {bpm} BPM</span><button onClick={() => showToast("Project settings")}><Gauge size={13} /> Session settings</button></div>
