@@ -24,14 +24,22 @@ class AceStepProvider(MusicGenerationProvider):
 
     provider_name = "ace-step"
 
+    @staticmethod
+    def _auth_headers(service: ServiceRecord) -> dict[str, str]:
+        api_key = (service.api_key or "").strip()
+        if not api_key:
+            return {}
+        return {"Authorization": f"Bearer {api_key}"}
+
     async def check_health(self, service: ServiceRecord) -> HealthCheckResult:
         if not service.base_url:
             return HealthCheckResult(False, None, "Base URL is not configured")
 
         url = f"{service.base_url.rstrip('/')}/health"
+        headers = self._auth_headers(service)
         started = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
                 res = await client.get(url)
             latency_ms = round((time.perf_counter() - started) * 1000)
             if res.is_success:
@@ -57,7 +65,8 @@ class AceStepProvider(MusicGenerationProvider):
         if ctx.service.model:
             payload["model"] = ctx.service.model
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        headers = self._auth_headers(ctx.service)
+        async with httpx.AsyncClient(timeout=30.0, headers=headers) as client:
             submit_res = await client.post(f"{base_url}/release_task", json=payload)
             submit_res.raise_for_status()
             submit_body = submit_res.json()
@@ -96,12 +105,14 @@ class AceStepProvider(MusicGenerationProvider):
             if not audio_path:
                 raise RuntimeError("ACE-Step generation timed out or returned no audio path")
 
+            is_external_url = audio_path.startswith("http://") or audio_path.startswith("https://")
             download_url = (
                 audio_path
-                if audio_path.startswith("http://") or audio_path.startswith("https://")
+                if is_external_url
                 else f"{base_url}/v1/audio?path={quote(audio_path, safe='')}"
             )
-            audio_res = await client.get(download_url, timeout=60.0)
+            download_headers = headers if (not is_external_url or download_url.startswith(base_url)) else {}
+            audio_res = await client.get(download_url, headers=download_headers, timeout=60.0)
             audio_res.raise_for_status()
 
         rel_path = f"projects/{ctx.project_id}/{ctx.generation_id}.wav"

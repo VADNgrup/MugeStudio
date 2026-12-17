@@ -288,3 +288,65 @@ def test_async_generation_flow_and_audio_range_streaming(
         storage_res = client.get("/api/storage")
         assert storage_res.status_code == 200
         assert len(storage_res.json()["data"]) == 4
+
+
+def test_ace_step_provider_sends_bearer_auth_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import httpx
+    from app.providers.ace_step import AceStepProvider
+    from app.providers.base import ServiceRecord
+
+    captured_headers: list[dict[str, str]] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, headers=None, **kwargs):
+            captured_headers.append(dict(headers or {}))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            return httpx.Response(200, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("app.providers.ace_step.httpx.AsyncClient", FakeAsyncClient)
+
+    provider = AceStepProvider()
+    svc_with_key = ServiceRecord(
+        id="custom-1",
+        name="Custom Cloud",
+        provider="custom",
+        deployment="cloud",
+        base_url="https://api.example.com",
+        model="v1",
+        enabled=True,
+        is_default=False,
+        connection_status="unknown",
+        last_checked_at=None,
+        api_key="sk-test-secret-1234",
+    )
+    svc_without_key = ServiceRecord(
+        id="local-1",
+        name="Local ACE",
+        provider="ace-step",
+        deployment="local",
+        base_url="http://127.0.0.1:8001",
+        model="v1",
+        enabled=True,
+        is_default=False,
+        connection_status="unknown",
+        last_checked_at=None,
+        api_key=None,
+    )
+
+    res1 = asyncio.run(provider.check_health(svc_with_key))
+    res2 = asyncio.run(provider.check_health(svc_without_key))
+    assert res1.online is True
+    assert res2.online is True
+    assert captured_headers[0] == {"Authorization": "Bearer sk-test-secret-1234"}
+    assert captured_headers[1] == {}
+
