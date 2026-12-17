@@ -448,19 +448,60 @@ async def delete_storage_item(item_id: str, request: Request):
 
             subtree_rows = conn.execute(
                 """
-                WITH RECURSIVE subtree(id) AS (
-                    SELECT id FROM storage_items WHERE id = ?
+                WITH RECURSIVE subtree(id, asset_id) AS (
+                    SELECT id, asset_id FROM storage_items WHERE id = ?
                     UNION ALL
-                    SELECT s.id FROM storage_items s
+                    SELECT s.id, s.asset_id FROM storage_items s
                     INNER JOIN subtree st ON s.parent_id = st.id
                 )
-                SELECT id FROM subtree
+                SELECT id, asset_id FROM subtree
                 """,
                 (item_id,),
             ).fetchall()
             deleted_count = len(subtree_rows)
+            candidate_asset_ids = list(
+                {str(row["asset_id"]) for row in subtree_rows if row["asset_id"]}
+            )
 
             conn.execute("DELETE FROM storage_items WHERE id = ?", (item_id,))
+
+            orphan_paths: list[str] = []
+            for asset_id in candidate_asset_ids:
+                asset_row = conn.execute(
+                    "SELECT id, relative_path, source_kind FROM audio_assets WHERE id = ?",
+                    (asset_id,),
+                ).fetchone()
+                if asset_row is None or asset_row["source_kind"] == "demo":
+                    continue
+                still_referenced = (
+                    conn.execute(
+                        "SELECT 1 FROM storage_items WHERE asset_id = ? LIMIT 1",
+                        (asset_id,),
+                    ).fetchone()
+                    or conn.execute(
+                        "SELECT 1 FROM clips WHERE asset_id = ? LIMIT 1",
+                        (asset_id,),
+                    ).fetchone()
+                    or conn.execute(
+                        "SELECT 1 FROM generations WHERE result_asset_id = ? LIMIT 1",
+                        (asset_id,),
+                    ).fetchone()
+                    or conn.execute(
+                        "SELECT 1 FROM generation_inputs WHERE asset_id = ? LIMIT 1",
+                        (asset_id,),
+                    ).fetchone()
+                )
+                if not still_referenced:
+                    conn.execute("DELETE FROM audio_assets WHERE id = ?", (asset_id,))
+                    orphan_paths.append(str(asset_row["relative_path"]))
+
+        for rel_path in orphan_paths:
+            try:
+                file_path = resolve_safe_audio_path(rel_path, cfg.audio_dir)
+                if file_path.is_file():
+                    file_path.unlink()
+            except (OSError, ValueError):
+                pass
 
         return json_data(
             {

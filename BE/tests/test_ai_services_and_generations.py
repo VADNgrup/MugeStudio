@@ -255,6 +255,12 @@ def test_async_generation_flow_and_audio_range_streaming(
         assert partial_audio.headers["content-range"] == "bytes 0-1023/352844"
         assert len(partial_audio.content) == 1024
 
+        # Canceling an already-succeeded generation preserves result payload (P2-9)
+        cancel_done = client.post(f"/api/generations/{gen_id}/cancel")
+        assert cancel_done.status_code == 200
+        assert cancel_done.json()["data"]["status"] == "succeeded"
+        assert cancel_done.json()["data"]["result"]["assetId"] == gen["result"]["assetId"]
+
         # 5. Failure fixture ([fail]) marks generation as failed cleanly
         failed_start = client.post(
             "/api/projects/midnight-in-kyoto/generations",

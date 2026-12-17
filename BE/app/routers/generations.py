@@ -361,7 +361,12 @@ async def cancel_generation(generation_id: str, request: Request):
                 404, "GENERATION_NOT_FOUND", f"Generation not found: {generation_id}"
             )
         if row["status"] in ("succeeded", "failed", "canceled"):
-            return json_data(serialize_generation(row))
+            asset = None
+            if row["result_asset_id"]:
+                asset = conn.execute(
+                    "SELECT * FROM audio_assets WHERE id = ?", (row["result_asset_id"],)
+                ).fetchone()
+            return json_data(serialize_generation(row, asset))
 
         with immediate_transaction(conn):
             conn.execute(
@@ -375,6 +380,11 @@ async def cancel_generation(generation_id: str, request: Request):
         updated = conn.execute(
             "SELECT * FROM generations WHERE id = ?", (generation_id,)
         ).fetchone()
-        return json_data(serialize_generation(updated))
+        asset = None
+        if updated["result_asset_id"]:
+            asset = conn.execute(
+                "SELECT * FROM audio_assets WHERE id = ?", (updated["result_asset_id"],)
+            ).fetchone()
+        return json_data(serialize_generation(updated, asset))
     finally:
         conn.close()
