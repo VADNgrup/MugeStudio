@@ -374,6 +374,7 @@ function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: Generati
     const resolvedAudioUrl = resolveMediaUrl(record.result?.audioUrl);
     const nextName = record.clipName?.trim() || clip.name;
     const nextAudioUrl = resolvedAudioUrl ?? clip.audioUrl;
+    const nextAssetId = record.result?.assetId ?? clip.assetId ?? clip.generation.assetId;
     const nextServiceId = record.serviceId || clip.generation.serviceId;
     const nextFileName = record.result?.fileName ?? clip.generation.fileName;
     const nextMetadataFileName = clip.generation.metadataFileName || `${clip.id}.meta`;
@@ -385,7 +386,9 @@ function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: Generati
       clip.name === nextName &&
       clip.duration === nextDuration &&
       clip.audioUrl === nextAudioUrl &&
+      clip.assetId === nextAssetId &&
       clip.generation.generationId === record.generationId &&
+      clip.generation.assetId === nextAssetId &&
       clip.generation.status === record.status &&
       clip.generation.serviceId === nextServiceId &&
       clip.generation.fileName === nextFileName &&
@@ -404,9 +407,11 @@ function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: Generati
       name: nextName,
       duration: nextDuration,
       audioUrl: nextAudioUrl,
+      ...(nextAssetId ? { assetId: nextAssetId } : {}),
       generation: {
         ...clip.generation,
         generationId: record.generationId,
+        ...(nextAssetId ? { assetId: nextAssetId } : {}),
         status: record.status,
         serviceId: nextServiceId,
         settings,
@@ -457,8 +462,10 @@ function mergeGenerationRecordsIntoClips(currentClips: Clip[], records: Generati
       color: targetTrack.color,
       duration: formatClipDuration(durationSeconds),
       audioUrl,
+      ...(record.result?.assetId ? { assetId: record.result.assetId } : {}),
       generation: {
         generationId: record.generationId,
+        ...(record.result?.assetId ? { assetId: record.result.assetId } : {}),
         status: record.status,
         serviceId: record.serviceId,
         settings,
@@ -847,6 +854,37 @@ export default function StudioApp() {
       setClips((current) => current.map((clip) => clip.id === updated.id ? mapBackendClipToClip(updated, clip) : clip));
     } catch (err) {
       if (!mountedRef.current) return;
+      if (err instanceof ApiClientError && err.errorCode === "CLIP_NOT_FOUND" && previousClip) {
+        const mergedClip: Clip = { ...previousClip, ...patch };
+        const resolvedAssetId = mergedClip.assetId ?? mergedClip.generation?.assetId ?? extractAssetIdFromAudioUrl(mergedClip.audioUrl);
+        try {
+          const created = await studioApi.createClip(currentProject.id, {
+            trackId: mergedClip.trackId,
+            ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+            ...(mergedClip.fileId ? { fileId: mergedClip.fileId } : {}),
+            name: mergedClip.name,
+            startMs: timelinePercentToMs(mergedClip.start),
+            durationMs: clipDurationMs(mergedClip),
+            volume: mergedClip.volume ?? 80,
+            fadeInMs: mergedClip.fadeIn ? defaultFadeMs : 0,
+            fadeOutMs: mergedClip.fadeOut ? defaultFadeMs : 0,
+            color: mergedClip.color,
+          });
+          if (!mountedRef.current) return;
+          const mapped = mapBackendClipToClip(created, mergedClip);
+          setClips((current) => current.map((clip) => clip.id === id ? mapped : clip));
+          setSelectedClip((current) => current === id ? mapped.id : current);
+          return;
+        } catch (createErr) {
+          if (!mountedRef.current) return;
+          if (createErr instanceof ApiClientError) {
+            setClips((current) => current.map((clip) => clip.id === id ? previousClip : clip));
+            showToast(createErr.message);
+            return;
+          }
+          return;
+        }
+      }
       if (err instanceof ApiClientError) {
         if (previousClip) {
           setClips((current) => current.map((clip) => clip.id === id ? previousClip : clip));
@@ -873,6 +911,35 @@ export default function StudioApp() {
       showToast("Clip duplicated");
     } catch (err) {
       if (!mountedRef.current) return;
+      if (err instanceof ApiClientError && err.errorCode === "CLIP_NOT_FOUND") {
+        const resolvedAssetId = selected.assetId ?? selected.generation?.assetId ?? extractAssetIdFromAudioUrl(selected.audioUrl);
+        try {
+          const created = await studioApi.createClip(currentProject.id, {
+            trackId: selected.trackId,
+            ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+            ...(selected.fileId ? { fileId: selected.fileId } : {}),
+            name: `${selected.name} copy`,
+            startMs: timelinePercentToMs(start),
+            durationMs: clipDurationMs(selected),
+            volume: selected.volume ?? 80,
+            fadeInMs: selected.fadeIn ? defaultFadeMs : 0,
+            fadeOutMs: selected.fadeOut ? defaultFadeMs : 0,
+            color: selected.color,
+          });
+          if (!mountedRef.current) return;
+          const mapped = mapBackendClipToClip(created);
+          setClips((current) => [...current.filter((item) => item.id !== mapped.id), mapped]);
+          setSelectedClip(mapped.id);
+          showToast("Clip duplicated");
+          return;
+        } catch (createErr) {
+          if (!mountedRef.current) return;
+          if (createErr instanceof ApiClientError) {
+            showToast(createErr.message);
+            return;
+          }
+        }
+      }
       if (err instanceof ApiClientError) {
         showToast(err.message);
         return;
@@ -897,6 +964,13 @@ export default function StudioApp() {
       showToast("Clip removed from arrangement");
     } catch (err) {
       if (!mountedRef.current) return;
+      if (err instanceof ApiClientError && err.errorCode === "CLIP_NOT_FOUND") {
+        // Clip only existed locally (e.g., historical generation not yet registered in clips table)
+        setClips((current) => current.filter((clip) => clip.id !== clipIdToDelete));
+        setSelectedClip("");
+        showToast("Clip removed from arrangement");
+        return;
+      }
       if (err instanceof ApiClientError) {
         showToast(err.message);
         return;
@@ -1149,23 +1223,47 @@ export default function StudioApp() {
       }
 
       if (record && record.status === "succeeded" && record.result) {
-        const resolvedAudioUrl = resolveMediaUrl(record.result.audioUrl) ?? record.result.audioUrl;
-        const completed: Clip = {
+        const result = record.result;
+        const resolvedAudioUrl = resolveMediaUrl(result.audioUrl) ?? result.audioUrl;
+        const durationSeconds = result.durationSeconds ?? clipSettings.durationSeconds;
+        let completed: Clip = {
           ...clip,
-          duration: formatClipDuration(record.result.durationSeconds ?? clipSettings.durationSeconds),
+          duration: formatClipDuration(durationSeconds),
           audioUrl: resolvedAudioUrl,
+          assetId: result.assetId,
           generation: {
             ...clip.generation!,
             generationId,
+            assetId: result.assetId,
             status: "succeeded",
-            fileName: record.result.fileName,
+            fileName: result.fileName,
             audioUrl: resolvedAudioUrl,
             isDemo: record.isDemo,
           },
         };
+        try {
+          const persisted = await studioApi.createClip(currentProject.id, {
+            trackId: completed.trackId,
+            assetId: result.assetId,
+            name: completed.name,
+            startMs: timelinePercentToMs(completed.start),
+            durationMs: Math.max(100, Math.round(durationSeconds * 1000)),
+            volume: completed.volume ?? 80,
+            fadeInMs: 0,
+            fadeOutMs: 0,
+            color: completed.color,
+          });
+          if (mountedRef.current) {
+            completed = mapBackendClipToClip(persisted, completed);
+          }
+        } catch {
+          // Keep completed local clip if arrangement registration fails
+        }
+        if (!mountedRef.current) return;
         setClips((current) => current.map((item) => item.id === id ? completed : item));
+        setSelectedClip((current) => current === id ? completed.id : current);
         setStorageItems((current) => upsertGeneratedAudioFile(upsertClipMetadataFile(current, completed, currentProject.id, currentProject.name), completed, currentProject.id, currentProject.name));
-        setSounds((current) => [{ name: completed.name, type: record.isDemo ? "AI generation (demo)" : "AI generation", duration: completed.duration, size: "Audio", color: completed.color, audioUrl: resolvedAudioUrl }, ...current]);
+        setSounds((current) => [{ name: completed.name, type: record.isDemo ? "AI generation (demo)" : "AI generation", duration: completed.duration, size: "Audio", color: completed.color, audioUrl: resolvedAudioUrl, assetId: result.assetId }, ...current]);
         addLog("Sound generated", `Saved “${completed.name}” as ${completed.generation!.fileName}`, "generate");
         void syncProjectLogs(currentProject.id);
         showToast(record.isDemo ? "Demo clip saved from backend" : "AI clip generated and saved");
