@@ -1110,22 +1110,33 @@ export default function StudioApp() {
     }
   }
 
-  function updateGeneratedClip(clipId: string, patch: Partial<Clip>) {
+  async function updateGeneratedClip(clipId: string, patch: Partial<Clip>): Promise<"saved" | "offline" | "error"> {
     const existing = clips.find((item) => item.id === clipId);
-    if (!existing?.generation) return;
+    if (!existing?.generation) return "error";
     const updated = { ...existing, ...patch, id: existing.id, duration: patch.generation?.settings ? formatClipDuration(patch.generation.settings.durationSeconds) : existing.duration, generation: { ...existing.generation, ...(patch.generation ?? {}), fileName: existing.generation.fileName, metadataFileName: existing.generation.metadataFileName } };
     setClips((current) => current.map((item) => item.id === clipId ? updated : item));
     setStorageItems((current) => upsertClipMetadataFile(current, updated, currentProject.id, currentProject.name));
-    addLog("Clip metadata updated", `Updated metadata for ${updated.generation.fileName}`, "edit");
     if (updated.generation.generationId) {
-      void studioApi.updateGeneration(updated.generation.generationId, {
-        clipName: updated.name,
-        prompt: updated.generation.settings.prompt,
-        settings: updated.generation.settings,
-      }).catch(() => {
-        // ignore if backend is offline
-      });
+      try {
+        await studioApi.updateGeneration(updated.generation.generationId, {
+          clipName: updated.name,
+          prompt: updated.generation.settings.prompt,
+          settings: updated.generation.settings,
+        });
+      } catch (err) {
+        if (err instanceof ApiClientError) {
+          setClips((current) => current.map((item) => item.id === clipId ? existing : item));
+          setStorageItems((current) => upsertClipMetadataFile(current, existing, currentProject.id, currentProject.name));
+          showToast(err.message || "Failed to save clip metadata / メタデータの保存に失敗しました");
+          return "error";
+        }
+        addLog("Clip metadata updated", `Updated metadata for ${updated.generation.fileName}`, "edit");
+        showToast("Backend offline — saved clip metadata locally");
+        return "offline";
+      }
     }
+    addLog("Clip metadata updated", `Updated metadata for ${updated.generation.fileName}`, "edit");
+    return "saved";
   }
 
   async function cancelGeneratedClip(clipId: string) {
@@ -1670,7 +1681,7 @@ function EditorView({ projectName, tracks, clips, sounds, selectedClip, setSelec
 function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating, services, selectedServiceId, onSelectService, clips, onManageServices, onGenerate, onUpdateClip, onCancelClip, onOpenInEditor, showToast }: {
   projectId: string; mode: GenerateMode; setMode: (mode: GenerateMode) => void; prompt: string; setPrompt: React.Dispatch<React.SetStateAction<string>>; generating: boolean;
   services: AIService[]; selectedServiceId: string; onSelectService: (id: string) => void; clips: Clip[]; onManageServices: () => void;
-  onGenerate: (settings: GenerationSettings) => void; onUpdateClip: (id: string, patch: Partial<Clip>) => void; onCancelClip: (clipId: string) => void;
+  onGenerate: (settings: GenerationSettings) => void; onUpdateClip: (id: string, patch: Partial<Clip>) => Promise<"saved" | "offline" | "error">; onCancelClip: (clipId: string) => void;
   onOpenInEditor: (clip: Clip) => void; showToast: (message: string) => void;
 }) {
   const [instrument, setInstrument] = useState("Drum");
@@ -1702,11 +1713,13 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
     setEditSettings({ ...clip.generation.settings, durationSeconds: Math.max(1, Math.min(30, Math.round(clip.generation.settings.durationSeconds))), effects: [...clip.generation.settings.effects] });
   };
   const closeEditor = () => { setEditingClipId(null); setEditSettings(null); setEditName(""); };
-  const saveEditedMetadata = () => {
+  const saveEditedMetadata = async () => {
     const clip = generatedClips.find((item) => item.id === editingClipId);
     if (!clip?.generation || !editSettings) return;
-    onUpdateClip(clip.id, { name: editName.trim() || clip.name, generation: { ...clip.generation, settings: editSettings } });
-    showToast("Clip metadata saved / メタデータを保存しました");
+    const status = await onUpdateClip(clip.id, { name: editName.trim() || clip.name, generation: { ...clip.generation, settings: editSettings } });
+    if (status === "saved") {
+      showToast("Clip metadata saved / メタデータを保存しました");
+    }
   };
   const copySettings = (clip: Clip) => {
     if (!clip.generation) return;
@@ -1716,9 +1729,10 @@ function GenerateView({ projectId, mode, setMode, prompt, setPrompt, generating,
     window.setTimeout(() => document.getElementById("sound-prompt")?.scrollIntoView({ behavior: "smooth", block: "center" }), 0);
     showToast("Settings copied. Edit them and generate a new clip. / 設定をコピーしました");
   };
-  const generateFromEditedClip = () => {
+  const generateFromEditedClip = async () => {
     if (!selectedGeneratedClip?.generation || !editSettings) return;
-    onUpdateClip(selectedGeneratedClip.id, { name: editName.trim() || selectedGeneratedClip.name, generation: { ...selectedGeneratedClip.generation, settings: editSettings } });
+    const status = await onUpdateClip(selectedGeneratedClip.id, { name: editName.trim() || selectedGeneratedClip.name, generation: { ...selectedGeneratedClip.generation, settings: editSettings } });
+    if (status === "error") return;
     onGenerate(editSettings);
   };
   const renderSettingsFields = (value: GenerationSettings, update: (patch: Partial<GenerationSettings>) => void, idPrefix: string) => <>
